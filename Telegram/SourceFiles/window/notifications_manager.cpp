@@ -1126,6 +1126,10 @@ Manager::DisplayOptions Manager::getNotificationOptions(
 		&& !item->out()
 		&& (peer->isNotificationsUser()
 			|| peer->isVerifyCodes());
+	result.isContactSignUp = item
+		&& item->isContactSignUp()
+		&& peer
+		&& peer->isUser();
 	return result;
 }
 

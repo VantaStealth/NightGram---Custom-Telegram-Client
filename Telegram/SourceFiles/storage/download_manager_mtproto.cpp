@@ -16,6 +16,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "apiwrap.h"
 #include "base/openssl_help.h"
 
+// AyuGram includes
+#include "nightgram/nightgram_settings.h"
+
+
 namespace Storage {
 namespace {
 
@@ -110,11 +114,15 @@ void DownloadManagerMtproto::Queue::removeSession(int index) {
 }
 
 DownloadManagerMtproto::DcSessionBalanceData::DcSessionBalanceData()
-: maxWaitedAmount(kStartWaitedInSession) {
+: maxWaitedAmount(NightGram::Settings::Instance().turboTransferBoost()
+	? (16 * kDownloadPartSize)
+	: kStartWaitedInSession) {
 }
 
 DownloadManagerMtproto::DcBalanceData::DcBalanceData()
-: sessions(kStartSessionsCount) {
+: sessions(NightGram::Settings::Instance().turboTransferBoost()
+	? 4
+	: kStartSessionsCount) {
 }
 
 DownloadManagerMtproto::DownloadManagerMtproto(not_null<ApiWrap*> api)
@@ -259,11 +267,17 @@ void DownloadManagerMtproto::requestSucceeded(
 		});
 		return;
 	}
+	const auto maxWaited = NightGram::Settings::Instance().turboTransferBoost()
+		? (32 * kDownloadPartSize)
+		: kMaxWaitedInSession;
+	const auto maxSessions = NightGram::Settings::Instance().turboTransferBoost()
+		? 12
+		: kMaxSessionsCount;
 	if (amountAtRequestStart == data.maxWaitedAmount
-		&& data.maxWaitedAmount < kMaxWaitedInSession) {
+		&& data.maxWaitedAmount < maxWaited) {
 		data.maxWaitedAmount = std::min(
 			data.maxWaitedAmount + kDownloadPartSize,
-			kMaxWaitedInSession);
+			maxWaited);
 		DEBUG_LOG(("Download (%1,%2) increased max waited amount %3."
 			).arg(dcId
 			).arg(index
@@ -283,7 +297,7 @@ void DownloadManagerMtproto::requestSucceeded(
 	if (dc.timeouts > 0) {
 		--dc.timeouts;
 		return;
-	} else if (dc.sessions.size() == kMaxSessionsCount) {
+	} else if (dc.sessions.size() >= maxSessions) {
 		return;
 	}
 	const auto now = crl::now();

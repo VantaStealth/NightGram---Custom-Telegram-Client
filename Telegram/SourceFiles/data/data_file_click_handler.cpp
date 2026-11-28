@@ -16,6 +16,11 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "data/data_photo.h"
 #include "main/main_session.h"
 
+// AyuGram includes
+#include "nightgram/transfer/transfer_manager.h"
+#include "window/window_controller.h"
+
+
 FileClickHandler::FileClickHandler(FullMsgId context)
 : _context(context) {
 }
@@ -125,6 +130,19 @@ void DocumentSaveClickHandler::SaveAndTrack(
 		not_null<DocumentData*> document,
 		Mode mode,
 		Fn<void()> started) {
+	if (mode != Mode::ToNewFile && itemId) {
+		if (const auto item = document->owner().message(itemId)) {
+			const auto window = Core::App().activeWindow();
+			const auto controller = window ? window->sessionController() : nullptr;
+			if (NightGram::Transfer::TransferManager::Instance()
+					.handleDocumentOpenOrSave(controller, document, item)) {
+				if (started) {
+					started();
+				}
+				return;
+			}
+		}
+	}
 	Save(itemId ? itemId : Data::FileOrigin(), document, mode, [=] {
 		if (document->loading() && !document->loadingFilePath().isEmpty()) {
 			if (const auto item = document->owner().message(itemId)) {

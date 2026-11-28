@@ -86,6 +86,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 // AyuGram includes
 #include "ayu/ayu_settings.h"
 #include "ayu/ayu_state.h"
+#include "nightgram/automator/automator_engine.h"
+#include "nightgram/transfer/transfer_manager.h"
 
 
 namespace {
@@ -660,13 +662,18 @@ not_null<HistoryItem*> History::addNewMessage(
 		localFlags,
 		detachExisting,
 		newMessage);
+	NightGram::Transfer::TransferManager::Instance().onMessageObserved(item);
 	if (type == NewMessageType::Existing || item->mainView()) {
 		return item;
 	}
 	if (newMessage && item->isHistoryEntry()) {
 		applyMessageChanges(item, message);
 	}
-	return addNewItem(item, newMessage);
+	const auto added = addNewItem(item, newMessage);
+	if (newMessage) {
+		NightGram::Automator::Engine::Instance().onIncomingMessage(added);
+	}
+	return added;
 }
 
 not_null<HistoryItem*> History::insertItem(

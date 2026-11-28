@@ -42,6 +42,11 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include <winrt/Windows.Data.Xml.Dom.h>
 #include <winrt/Windows.UI.Notifications.h>
 
+// AyuGram includes
+#include "nightgram/features/contact_cleanup.h"
+#include "nightgram/nightgram_settings.h"
+
+
 HICON qt_pixmapToWinHICON(const QPixmap &);
 
 using namespace winrt::Windows::UI::Notifications;
@@ -85,8 +90,17 @@ crl::time LastSettingsQueryMs/* = 0*/;
             arguments="action=mark&amp;)" + wid + LR"("
             activationType="background"/>
 )";
+	const auto deleteContact = LR"(
+        <action
+            content="Delete Chat &amp; Contact"
+            arguments="action=ng_delete_contact&amp;)" + wid + LR"("
+            activationType="background"/>
+)";
+	const auto showDelete = options.isContactSignUp
+		&& NightGram::Settings::Instance().contactSignupDeleteAction();
 	const auto actions = (options.hideReplyButton ? L"" : fastReply)
-		+ (options.hideMarkAsRead ? L"" : markAsRead);
+		+ (options.hideMarkAsRead ? L"" : markAsRead)
+		+ (showDelete ? deleteContact : L"");
 	return LR"(
 <toast launch="action=open&amp;)" + wid + LR"(">
 	<visual>
@@ -681,7 +695,12 @@ void Manager::Private::handleActivation(const ToastActivation &activation) {
 	}
 
 	const auto manager = *_guarded;
-	if (action == "reply") {
+	if (action == "ng_delete_contact") {
+		clearNotification(id);
+		NightGram::DeleteChatAndContactByIds(
+			id.contextId.sessionId,
+			id.contextId.peerId);
+	} else if (action == "reply") {
 		manager->notificationReplied(id, text);
 	} else if (action == "mark") {
 		manager->notificationReplied(id, TextWithTags());

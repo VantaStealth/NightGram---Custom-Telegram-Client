@@ -828,6 +828,24 @@ private:
 
 	base::unique_qptr<Ui::PopupMenu> _menu;
 
+	[[nodiscard]] bool ngUseInactiveDrawer() const;
+	void ngRebuildInactiveSplit();
+	[[nodiscard]] Row *ngRowAtLocalY(
+		int y,
+		int *outRowTop = nullptr,
+		bool *outInMoreBar = nullptr) const;
+	void ngPaintMoreBar(Painter &p, int fullWidth, bool selected) const;
+
+	std::vector<not_null<Row*>> _ngActiveRows;
+	std::vector<int> _ngActiveTops;
+	std::vector<not_null<Row*>> _ngInactiveRows;
+	std::vector<int> _ngInactiveTops;
+	int _ngMoreBarTop = 0;
+	int _ngTotalHeight = 0;
+	bool _ngInactiveExpanded = false;
+	bool _ngMoreSelected = false;
+	bool _ngMorePressed = false;
+
 };
 
 } // namespace Dialogs

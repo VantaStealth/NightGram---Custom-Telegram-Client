@@ -34,6 +34,7 @@ include(cmake/lib_stripe.cmake)
 include(cmake/lib_tgcalls.cmake)
 include(cmake/lib_prisma.cmake)
 include(cmake/lib_fido2.cmake)
+include(cmake/lib_nightgram_qjs.cmake)
 include(cmake/td_export.cmake)
 include(cmake/td_iv.cmake)
 include(cmake/td_lang.cmake)
@@ -105,6 +106,9 @@ PRIVATE
 
     # AyuGram filters
     ayugram::lib_icu
+
+    # NightGram
+    nightgram::lib_qjs
 )
 
 set(ayugram_files
@@ -257,6 +261,30 @@ set(ayugram_files
         info/profile/info_profile_music_button.h
 )
 
+set(nightgram_files
+        nightgram/nightgram_infra.cpp
+        nightgram/nightgram_infra.h
+        nightgram/nightgram_settings.cpp
+        nightgram/nightgram_settings.h
+        nightgram/automator/automator_engine.cpp
+        nightgram/automator/automator_engine.h
+        nightgram/automator/script_templates.h
+        nightgram/features/contact_cleanup.cpp
+        nightgram/features/contact_cleanup.h
+        nightgram/features/inactive_chats.cpp
+        nightgram/features/inactive_chats.h
+        nightgram/transfer/bundle_protocol.cpp
+        nightgram/transfer/bundle_protocol.h
+        nightgram/transfer/transfer_manager.cpp
+        nightgram/transfer/transfer_manager.h
+        nightgram/transfer/zip_utils.cpp
+        nightgram/transfer/zip_utils.h
+        nightgram/ui/nightgram_context_menu.cpp
+        nightgram/ui/nightgram_context_menu.h
+        nightgram/ui/settings_nightgram.cpp
+        nightgram/ui/settings_nightgram.h
+)
+
 if (NOT DESKTOP_APP_DISABLE_SWIFT6)
     telegram_add_apple_swift_runtime(Telegram)
 endif()
@@ -266,6 +294,7 @@ nice_target_sources(Telegram ${src_loc}
 PRIVATE
     ${style_files}
     ${ayugram_files}
+    ${nightgram_files}
 
     api/api_attached_stickers.cpp
     api/api_attached_stickers.h

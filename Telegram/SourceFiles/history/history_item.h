@@ -316,6 +316,9 @@ public:
 	[[nodiscard]] bool isGroupEssential() const {
 		return _flags & MessageFlag::IsGroupEssential;
 	}
+	[[nodiscard]] bool isContactSignUp() const {
+		return (_flags & MessageFlag::IsContactSignUp) != 0;
+	}
 	[[nodiscard]] bool isLocalUpdateMedia() const {
 		return _flags & MessageFlag::IsLocalUpdateMedia;
 	}

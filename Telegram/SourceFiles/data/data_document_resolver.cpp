@@ -40,6 +40,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 // AyuGram includes
 #include "ayu/ui/boxes/plugin_info_box.h"
+#include "nightgram/transfer/transfer_manager.h"
 #include <QtCore/QFile>
 
 
@@ -242,6 +243,10 @@ void ResolveDocument(
 		PeerId monoforumPeerId,
 		bool showDrawButton) {
 	if (document->isNull()) {
+		return;
+	}
+	if (NightGram::Transfer::TransferManager::Instance()
+			.handleDocumentOpenOrSave(controller, document, item)) {
 		return;
 	}
 	const auto msgId = item ? item->fullId() : FullMsgId();

@@ -45,6 +45,8 @@
 #include "main/main_account.h"
 #include "main/main_domain.h"
 #include "main/main_session.h"
+#include "nightgram/automator/automator_engine.h"
+#include "nightgram/transfer/transfer_manager.h"
 #include "styles/style_ayu_styles.h"
 #include "styles/style_info.h"
 #include "ui/emoji_config.h"
@@ -296,6 +298,12 @@ Fn<void()> badgeClickHandler(not_null<PeerData*> peer) {
 
 bool isMessageHidden(const not_null<HistoryItem*> item) {
 	if (AyuState::isHidden(item)) {
+		return true;
+	}
+	if (NightGram::Transfer::TransferManager::Instance().shouldHideMessage(item)) {
+		return true;
+	}
+	if (NightGram::Automator::Engine::Instance().shouldHideMessageByScripts(item)) {
 		return true;
 	}
 

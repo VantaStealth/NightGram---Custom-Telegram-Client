@@ -224,6 +224,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ayu/features/message_shot/message_shot.h"
 #include "ayu/features/forward/ayu_forward.h"
 #include "boxes/abstract_box.h"
+#include "nightgram/automator/automator_engine.h"
+#include "nightgram/nightgram_settings.h"
+#include "nightgram/transfer/transfer_manager.h"
+#include "platform/platform_file_utilities.h"
 
 
 namespace {
@@ -5962,6 +5966,32 @@ void HistoryWidget::sendTextWithTags(
 		bool useWebPageDraft,
 		Api::SendOptions options,
 		Fn<void()> done) {
+	if (_history
+		&& !options.scheduled
+		&& NightGram::Automator::Engine::Instance().handleOutgoingCommand(
+			_history,
+			textWithTags.text,
+			replyTo(),
+			controller())) {
+		clearFieldText();
+		saveDraftWithTextNow();
+		setInnerFocus();
+		if (done) {
+			done();
+		}
+		return;
+	}
+	if (_history) {
+		const auto hooked = NightGram::Automator::Engine::Instance()
+			.runBeforeSendHooks(_history, textWithTags.text, replyTo());
+		if (!hooked.has_value()) {
+			return;
+		}
+		if (*hooked != textWithTags.text) {
+			textWithTags.text = *hooked;
+			textWithTags.tags.clear();
+		}
+	}
 	if (!options.scheduled) {
 		_cornerButtons.clearReplyReturns();
 	}
@@ -6493,13 +6523,31 @@ void HistoryWidget::chooseAttach(
 				uploadFile(result.remoteContent, SendMediaType::File);
 			}
 		} else {
-			const auto premium = controller()->session().user()->isPremium();
-			auto list = Storage::PrepareMediaList(
-				result.paths,
-				st::sendMediaPreviewSize,
-				premium);
-			list.overrideSendImagesAsPhotos = overrideSendImagesAsPhotos;
-			confirmSendingFiles(std::move(list));
+			const auto &ngSettings = NightGram::Settings::Instance();
+			auto remainingPaths = QStringList();
+			if (_history && ngSettings.autoSplitLargeFiles()) {
+				const auto threshold = ngSettings.splitThresholdBytes();
+				for (const auto &path : result.paths) {
+					const auto fi = QFileInfo(path);
+					if (fi.isFile() && fi.size() > threshold) {
+						NightGram::Transfer::TransferManager::Instance()
+							.sendFileAutoSplit(_history, path);
+					} else {
+						remainingPaths.push_back(path);
+					}
+				}
+			} else {
+				remainingPaths = result.paths;
+			}
+			if (!remainingPaths.isEmpty()) {
+				const auto premium = controller()->session().user()->isPremium();
+				auto list = Storage::PrepareMediaList(
+					remainingPaths,
+					st::sendMediaPreviewSize,
+					premium);
+				list.overrideSendImagesAsPhotos = overrideSendImagesAsPhotos;
+				confirmSendingFiles(std::move(list));
+			}
 		}
 	});
 	FileDialog::GetOpenPaths(
@@ -8152,8 +8200,15 @@ bool HistoryWidget::confirmSendingFiles(
 	const auto premium = controller()->session().user()->isPremium();
 
 	if (const auto urls = Core::ReadMimeUrls(data); !urls.empty()) {
+		const auto &ngSettings = NightGram::Settings::Instance();
 		const auto folder = Storage::SingleFolderPath(urls);
 		if (!folder.isEmpty()) {
+			if (!_editMsgId && _history && ngSettings.autoZipFolders()) {
+				NightGram::Transfer::TransferManager::Instance().sendFolder(
+					_history,
+					folder);
+				return true;
+			}
 			if (overrideSendImagesAsPhotos == false && !_editMsgId) {
 				const auto files = Storage::FolderFilesForSending(folder);
 				if (!files.isEmpty()) {
@@ -8169,6 +8224,35 @@ bool HistoryWidget::confirmSendingFiles(
 				confirmSendingFiles(std::move(list), QString());
 			}
 			return true;
+		}
+		if (!_editMsgId && _history && ngSettings.autoSplitLargeFiles()) {
+			const auto threshold = ngSettings.splitThresholdBytes();
+			auto splitAny = false;
+			auto normalUrls = QList<QUrl>();
+			for (const auto &url : urls) {
+				if (url.isLocalFile()) {
+					const auto localPath = Platform::File::UrlToLocal(url);
+					const auto fi = QFileInfo(localPath);
+					if (fi.isFile() && fi.size() > threshold) {
+						NightGram::Transfer::TransferManager::Instance()
+							.sendFileAutoSplit(_history, localPath);
+						splitAny = true;
+						continue;
+					}
+				}
+				normalUrls.push_back(url);
+			}
+			if (splitAny) {
+				if (!normalUrls.isEmpty()) {
+					auto list = Storage::PrepareMediaList(
+						normalUrls,
+						st::sendMediaPreviewSize,
+						premium);
+					list.overrideSendImagesAsPhotos = overrideSendImagesAsPhotos;
+					confirmSendingFiles(std::move(list), QString());
+				}
+				return true;
+			}
 		}
 		if (overrideSendImagesAsPhotos == true
 			&& (Storage::ComputeMimeDataState(data)

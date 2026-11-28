@@ -34,6 +34,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 #include <QtCore/QFileInfo>
 
+// AyuGram includes
+#include "nightgram/nightgram_settings.h"
+
+
 namespace Storage {
 namespace {
 
@@ -149,6 +153,11 @@ void Uploader::Entry::setDocSize(int64 size) {
 	docSize = size;
 	constexpr auto limit0 = 1024 * 1024;
 	constexpr auto limit1 = 32 * limit0;
+	if (NightGram::Settings::Instance().turboTransferBoost()
+		&& docSize >= limit0) {
+		setPartSize(kDocumentUploadPartSize4);
+		return;
+	}
 	if (docSize >= limit0 || !setPartSize(kDocumentUploadPartSize0)) {
 		if (docSize > limit1 || !setPartSize(kDocumentUploadPartSize1)) {
 			if (!setPartSize(kDocumentUploadPartSize2)) {
@@ -684,7 +693,12 @@ QByteArray Uploader::readDocPart(not_null<Entry*> entry) {
 
 bool Uploader::canAddDcIndex() const {
 	const auto count = int(_sentPerDcIndex.size());
-	return (count < kMaxSessionsCount)
+	const auto turbo = NightGram::Settings::Instance().turboTransferBoost();
+	const auto maxSessions = turbo ? 12 : kMaxSessionsCount;
+	if (turbo && count < 4) {
+		return true;
+	}
+	return (count < maxSessions)
 		&& (count == int(_dcIndicesWithFastRequests.size()));
 }
 
@@ -797,7 +811,10 @@ auto Uploader::sendDocPart(not_null<Entry*> entry, uchar dcIndex)
 	const auto itemId = entry->itemId;
 	const auto alreadySent = _sentPerDcIndex[dcIndex];
 	const auto willProbablyBeSent = entry->docPartSize;
-	if (alreadySent + willProbablyBeSent > kMaxUploadPerSession) {
+	const auto maxPerSession = NightGram::Settings::Instance().turboTransferBoost()
+		? (4 * 1024 * 1024)
+		: kMaxUploadPerSession;
+	if (alreadySent + willProbablyBeSent > maxPerSession) {
 		return SendResult::DcIndexFull;
 	}
 
@@ -903,7 +920,10 @@ void Uploader::maybeSend() {
 	if (usedDcIndices.empty()) {
 		_nextTimer.cancel();
 	} else {
-		_nextTimer.callOnce(kUploadRequestInterval);
+		const auto interval = NightGram::Settings::Instance().turboTransferBoost()
+			? crl::time(30)
+			: kUploadRequestInterval;
+		_nextTimer.callOnce(interval);
 	}
 }
 

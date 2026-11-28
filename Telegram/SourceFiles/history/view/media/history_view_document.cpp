@@ -48,6 +48,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 // AyuGram includes
 #include "ayu/ayu_settings.h"
 #include "ayu/features/message_shot/message_shot.h"
+#include "nightgram/transfer/bundle_protocol.h"
+#include "nightgram/transfer/transfer_manager.h"
 
 
 namespace HistoryView {
@@ -498,6 +500,11 @@ void Document::createComponents() {
 }
 
 void Document::fillNamedFromData(not_null<HistoryDocumentNamed*> named) {
+	if (const auto customName = NightGram::Transfer::TransferManager::Instance()
+			.formatDisplayName(_realParent, _data)) {
+		named->name.setText(st::semiboldTextStyle, *customName);
+		return;
+	}
 	named->name.setText(
 		st::semiboldTextStyle,
 		CleanTagSymbols(Ui::Text::FormatSongNameFor(_data).string()));
@@ -1737,6 +1744,10 @@ bool Document::updateStatusText() const {
 			QString::number(percent));
 		_statusSize = Ui::FileStatusSizeReady;
 	}
+	if (const auto customStatus = NightGram::Transfer::TransferManager::Instance()
+			.formatStatusText(_realParent, _data)) {
+		_statusText = *customStatus;
+	}
 	return showPause;
 }
 
@@ -2017,6 +2028,16 @@ void Document::revealSpoilers() {
 }
 
 Ui::Text::String Document::createCaption() const {
+	if (NightGram::Transfer::ParseBundleManifestItem(_realParent).has_value()) {
+		const auto clean = NightGram::Transfer::StripBundleMachineTag(
+			_realParent->originalText().text);
+		if (clean.isEmpty()) {
+			return Ui::Text::String();
+		}
+		auto result = Ui::Text::String(st::minPhotoSize - st::msgPadding.left() - st::msgPadding.right());
+		result.setText(st::messageTextStyle, clean);
+		return result;
+	}
 	return File::createCaption(_realParent);
 }
 

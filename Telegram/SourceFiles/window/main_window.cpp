@@ -62,6 +62,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 // AyuGram includes
 #include "ayu/ui/ayu_logo.h"
+#include "nightgram/nightgram_settings.h"
 
 
 namespace Window {
@@ -920,8 +921,10 @@ void MainWindow::updateTitle() {
 		? session->activeChatCurrent()
 		: Dialogs::Key();
 	const auto thread = key ? key.thread() : nullptr;
+	const auto customBrand = NightGram::Settings::Instance().customWindowTitle();
+	const auto defaultBrand = customBrand.isEmpty() ? u"NightGram"_q : customBrand;
 	if (!thread) {
-		setTitle((user.isEmpty() ? u"AyuGram"_q : user) + added + suffix);
+		setTitle((user.isEmpty() ? defaultBrand : user) + added + suffix);
 		return;
 	}
 	const auto history = thread->owningHistory();

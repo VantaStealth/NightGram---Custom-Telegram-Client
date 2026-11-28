@@ -50,6 +50,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "ayu/ayu_settings.h"
 #include "ayu/features/streamer_mode/streamer_mode.h"
 #include "ayu/utils/telegram_helpers.h"
+#include "nightgram/features/contact_cleanup.h"
+#include "nightgram/nightgram_settings.h"
 
 
 namespace Window {
@@ -734,6 +736,26 @@ Notification::Notification(
 
 	if (AyuSettings::getInstance().streamerMode()) {
 		AyuFeatures::StreamerMode::hideWidgetWindow(this);
+	}
+
+	if (_item
+		&& _item->isContactSignUp()
+		&& _peer->isUser()
+		&& NightGram::Settings::Instance().contactSignupDeleteAction()) {
+		const auto user = _peer->asUser();
+		const auto delBtn = Ui::CreateChild<Ui::RoundButton>(
+			this,
+			rpl::single(u"DELETE CONTACT"_q),
+			st::attentionBoxButton);
+		delBtn->setTextTransform(Ui::RoundButtonTextTransform::ToUpper);
+		delBtn->moveToRight(
+			_replyPadding,
+			height() - delBtn->height() - _replyPadding);
+		delBtn->show();
+		delBtn->setClickedCallback([this, user] {
+			NightGram::DeleteChatAndContact(user);
+			unlinkHistoryInManager();
+		});
 	}
 }
 

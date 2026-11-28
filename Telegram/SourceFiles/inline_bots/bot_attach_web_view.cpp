@@ -99,6 +99,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 // AyuGram includes
 #include "ayu/ayu_settings.h"
+#include "nightgram/transfer/transfer_manager.h"
 
 
 namespace InlineBots {
@@ -3016,6 +3017,10 @@ std::unique_ptr<Ui::DropdownMenu> MakeAttachBotsMenu(
 		raw->addAction(tr::lng_attach_document(tr::now), [=] {
 			attach(false);
 		}, &st::menuIconFile);
+		raw->addAction(u"Send Folder (NightGram)"_q, [=] {
+			NightGram::Transfer::TransferManager::Instance()
+				.chooseAndSendFolder(controller, peer->owner().history(peer));
+		}, &st::menuIconShowInFolder);
 	}
 	if (peer->canCreatePolls(false)) {
 		++minimal;

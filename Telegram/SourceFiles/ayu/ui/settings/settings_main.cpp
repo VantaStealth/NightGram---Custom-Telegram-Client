@@ -17,6 +17,7 @@
 #include "ayu/ui/settings/settings_general.h"
 #include "ayu/ui/settings/settings_other.h"
 #include "core/version.h"
+#include "nightgram/ui/settings_nightgram.h"
 #include "settings/settings_builder.h"
 #include "settings/settings_common.h"
 #include "styles/style_ayu_settings.h"
@@ -100,6 +101,11 @@ void BuildCategories(SectionBuilder &builder) {
 
 	builder.addSubsectionTitle(tr::ayu_CategoriesHeader());
 
+	builder.addSectionButton({
+		.title = rpl::single(u"NightGram Studio"_q),
+		.targetSection = NightGramSection::Id(),
+		.icon = { &st::menuIconPremium },
+	});
 	builder.addSectionButton({
 		.title = rpl::single(QString("AyuGram")),
 		.targetSection = AyuGhost::Id(),

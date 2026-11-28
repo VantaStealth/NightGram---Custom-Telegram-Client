@@ -1,0 +1,122 @@
+name: Build NightGram Desktop (Windows x64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      config:
+        description: "Build configuration (Debug is much faster for testing)"
+        required: true
+        default: "Debug"
+        type: choice
+        options:
+          - Debug
+          - Release
+      api_id:
+        description: "Telegram API ID (optional — falls back to repo secret TDESKTOP_API_ID)"
+        required: false
+        default: ""
+      api_hash:
+        description: "Telegram API Hash (optional — falls back to repo secret TDESKTOP_API_HASH)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build-win64:
+    runs-on: windows-2022
+    timeout-minutes: 350
+
+    env:
+      BUILD_ROOT: D:\TBuild
+      REPO_DIR: D:\TBuild\tdesktop
+
+    steps:
+      - name: Check available disk space
+        shell: pwsh
+        run: |
+          Get-PSDrive -PSProvider FileSystem | Select-Object Name, @{N='FreeGB';E={[math]::Round($_.Free/1GB,1)}}
+
+      - name: Checkout NightGram (with submodules)
+        uses: actions/checkout@v4
+        with:
+          path: tdesktop
+          submodules: recursive
+
+      - name: Move checkout into expected BuildPath layout
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "$env:BUILD_ROOT" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$env:BUILD_ROOT\Libraries" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$env:BUILD_ROOT\ThirdParty" | Out-Null
+          Move-Item -Path "$env:GITHUB_WORKSPACE\tdesktop" -Destination "$env:REPO_DIR"
+
+      - name: Setup Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Restore cached prebuilt Libraries & ThirdParty
+        id: cache-deps
+        uses: actions/cache@v4
+        with:
+          path: |
+            D:\TBuild\Libraries
+            D:\TBuild\ThirdParty
+          key: nightgram-win64-deps-${{ inputs.config }}-${{ hashFiles('tdesktop/Telegram/build/prepare/prepare.py', 'tdesktop/Telegram/build/qt_version.py') }}
+          restore-keys: |
+            nightgram-win64-deps-${{ inputs.config }}-
+            nightgram-win64-deps-
+
+      - name: Setup MSVC x64 Developer Environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Prepare Dependencies (cached after first build)
+        shell: cmd
+        working-directory: D:\TBuild
+        run: |
+          if "${{ inputs.config }}"=="Debug" (
+            tdesktop\Telegram\build\prepare\win.bat skip-release
+          ) else (
+            tdesktop\Telegram\build\prepare\win.bat
+          )
+
+      - name: Configure NightGram with CMake
+        shell: cmd
+        working-directory: D:\TBuild\tdesktop\Telegram
+        env:
+          API_ID: ${{ inputs.api_id || secrets.TDESKTOP_API_ID || '2040' }}
+          API_HASH: ${{ inputs.api_hash || secrets.TDESKTOP_API_HASH || 'b18441a1ff607e10a989891a5462e627' }}
+        run: |
+          configure.bat x64 -D TDESKTOP_API_ID=%API_ID% -D TDESKTOP_API_HASH=%API_HASH%
+
+      - name: Build NightGram (${{ inputs.config }})
+        shell: cmd
+        working-directory: D:\TBuild\tdesktop
+        run: |
+          cmake --build out --config ${{ inputs.config }} --target Telegram --parallel
+
+      - name: Package Portable NightGram Archive
+        shell: pwsh
+        run: |
+          $outDir = "$env:REPO_DIR\out\${{ inputs.config }}"
+          $stage = "$env:BUILD_ROOT\NightGram-win64-${{ inputs.config }}"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          $exe = Get-ChildItem -Path $outDir -Filter "*.exe" | Where-Object { $_.Name -match 'AyuGram|Telegram|NightGram' } | Select-Object -First 1
+          if (-not $exe) { throw "Built executable not found in $outDir" }
+          Copy-Item $exe.FullName (Join-Path $stage "NightGram.exe") -Force
+          if (Test-Path "$outDir\modules") {
+            Copy-Item "$outDir\modules" (Join-Path $stage "modules") -Recurse -Force
+          }
+          Get-ChildItem -Path $outDir -Filter "*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination $stage -Force
+          Compress-Archive -Path "$stage\*" -DestinationPath "$env:BUILD_ROOT\NightGram-win64-${{ inputs.config }}.zip" -Force
+
+      - name: Upload NightGram Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NightGram-win64-${{ inputs.config }}
+          path: D:\TBuild\NightGram-win64-${{ inputs.config }}.zip
+          retention-days: 14

@@ -105,6 +105,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 // AyuGram includes
 #include "ayu/ui/ayu_userpic.h"
 #include "ayu/utils/telegram_helpers.h"
+#include "nightgram/features/inactive_chats.h"
+#include "nightgram/nightgram_settings.h"
 #include "styles/style_ayu_icons.h"
 
 
@@ -352,6 +354,11 @@ InnerWidget::InnerWidget(
 	) | rpl::on_next([=] {
 		refresh();
 		refreshEmpty();
+	}, lifetime());
+
+	NightGram::Settings::Instance().inactiveLayoutChanged(
+	) | rpl::on_next([=] {
+		refresh();
 	}, lifetime());
 
 	session().data().itemRemoved(
@@ -1250,7 +1257,47 @@ void InnerWidget::paintEvent(QPaintEvent *e) {
 		const auto selected = isPressed()
 			? (_pressed ? _pressed->key() : Key())
 			: (_selected ? _selected->key() : Key());
-		if (shownBottom) {
+		const_cast<InnerWidget*>(this)->ngRebuildInactiveSplit();
+		if (ngUseInactiveDrawer() && !_ngInactiveRows.empty()) {
+			const auto skip = dialogsOffset();
+			const auto clipTop = dialogsClip.top() - skip;
+			const auto clipBottom = clipTop + dialogsClip.height();
+			p.save();
+			for (auto idx = 0; idx < int(_ngActiveRows.size()); ++idx) {
+				const auto row = _ngActiveRows[idx];
+				const auto rowTop = _ngActiveTops[idx];
+				const auto rowH = row->height();
+				if (rowTop + rowH <= clipTop || rowTop >= clipBottom) {
+					continue;
+				}
+				p.save();
+				p.translate(0, rowTop);
+				paintRow(row, (row->key() == selected), true);
+				p.restore();
+			}
+			const auto barH = st::dialogsImportantBarHeight;
+			if (_ngMoreBarTop + barH > clipTop && _ngMoreBarTop < clipBottom) {
+				p.save();
+				p.translate(0, _ngMoreBarTop);
+				ngPaintMoreBar(p, fullWidth, _ngMoreSelected || _ngMorePressed);
+				p.restore();
+			}
+			if (_ngInactiveExpanded) {
+				for (auto idx = 0; idx < int(_ngInactiveRows.size()); ++idx) {
+					const auto row = _ngInactiveRows[idx];
+					const auto rowTop = _ngInactiveTops[idx];
+					const auto rowH = row->height();
+					if (rowTop + rowH <= clipTop || rowTop >= clipBottom) {
+						continue;
+					}
+					p.save();
+					p.translate(0, rowTop);
+					paintRow(row, (row->key() == selected), true);
+					p.restore();
+				}
+			}
+			p.restore();
+		} else if (shownBottom) {
 			const auto skip = dialogsOffset();
 			const auto promoted = fixedOnTopCount();
 			const auto reorderingPinned = (_aboveIndex >= 0)
@@ -2296,12 +2343,20 @@ void InnerWidget::selectByMouse(QPoint globalPosition) {
 			&& mouseY < _collapsedRows.size() * st::dialogsImportantBarHeight)
 			? (mouseY / st::dialogsImportantBarHeight)
 			: -1;
+		ngRebuildInactiveSplit();
+		auto ngMoreSelected = false;
+		auto ngRowTop = 0;
+		const auto useNgDrawer = ngUseInactiveDrawer() && !_ngInactiveRows.empty();
 		const auto selected = (collapsedSelected >= 0)
 			? nullptr
 			: (mouseY >= offset)
-			? _shownList->rowAtY(mouseY - offset)
+			? (useNgDrawer
+				? ngRowAtLocalY(mouseY - offset, &ngRowTop, &ngMoreSelected)
+				: _shownList->rowAtY(mouseY - offset))
 			: nullptr;
-		const auto mappedY = selected ? mouseY - offset - selected->top() : 0;
+		const auto mappedY = selected
+			? (mouseY - offset - (useNgDrawer ? ngRowTop : selected->top()))
+			: 0;
 		const auto selectedTopicJump = selected
 			&& selected->lookupIsInTopicJump(local.x(), mappedY);
 		const auto selectedRightButton = selected
@@ -2326,17 +2381,23 @@ void InnerWidget::selectByMouse(QPoint globalPosition) {
 		}
 		if (_collapsedSelected != collapsedSelected
 			|| _selected != selected
+			|| _ngMoreSelected != ngMoreSelected
 			|| _communitySelected != communitySelected
 			|| _selectedTopicJump != selectedTopicJump
 			|| _selectedRightButton != selectedRightButton) {
 			updateSelectedRow();
 			_selected = selected;
+			_ngMoreSelected = ngMoreSelected;
 			_communitySelected = communitySelected;
 			_selectedTopicJump = selectedTopicJump;
 			_selectedRightButton = selectedRightButton;
 			_collapsedSelected = collapsedSelected;
 			updateSelectedRow();
+			if (useNgDrawer) {
+				update(0, offset + _ngMoreBarTop, width(), st::dialogsImportantBarHeight);
+			}
 			setCursor((_selected
+				|| _ngMoreSelected
 				|| _collapsedSelected >= 0
 				|| _communitySelected >= 0)
 				? style::cur_pointer
@@ -2528,6 +2589,7 @@ void InnerWidget::mousePressEvent(QMouseEvent *e) {
 	setCommunityPressed(_communitySelected);
 	_pressedMorePosts = _selectedMorePosts;
 	_pressedChatTypeFilter = _selectedChatTypeFilter;
+	_ngMorePressed = _ngMoreSelected;
 
 	const auto alt = (e->modifiers() & Qt::AltModifier);
 	if (alt && showChatPreview()) {
@@ -3102,6 +3164,12 @@ void InnerWidget::mousePressReleased(
 	_pressedMorePosts = false;
 	const auto pressedChatTypeFilter = _pressedChatTypeFilter;
 	_pressedChatTypeFilter = false;
+	const auto ngMorePressed = base::take(_ngMorePressed);
+	if (ngMorePressed && _ngMoreSelected && pressButton == Qt::LeftButton) {
+		_ngInactiveExpanded = !_ngInactiveExpanded;
+		refresh();
+		return;
+	}
 	if (wasDragging) {
 		selectByMouse(globalPosition);
 	}
@@ -3914,6 +3982,123 @@ void InnerWidget::refreshShownList() {
 		_shownList->updateHeights(_narrowRatio);
 		_activeSubItemsRow = nullptr;
 	}
+	ngRebuildInactiveSplit();
+}
+
+bool InnerWidget::ngUseInactiveDrawer() const {
+	return (_state == WidgetState::Default)
+		&& !_openedFolder
+		&& !_openedForum
+		&& !_openedCommunity
+		&& !_savedSublists
+		&& !_filterId
+		&& !_skipTopDialog
+		&& NightGram::Settings::Instance().autoCollapseInactiveChats();
+}
+
+void InnerWidget::ngRebuildInactiveSplit() {
+	_ngActiveRows.clear();
+	_ngActiveTops.clear();
+	_ngInactiveRows.clear();
+	_ngInactiveTops.clear();
+	_ngMoreBarTop = 0;
+	_ngTotalHeight = 0;
+	if (!ngUseInactiveDrawer() || !_shownList) {
+		return;
+	}
+	auto activeY = 0;
+	for (const auto &row : _shownList->all()) {
+		if (NightGram::IsDialogRowInactive(row, _filterId)) {
+			_ngInactiveRows.push_back(row);
+		} else {
+			_ngActiveRows.push_back(row);
+			_ngActiveTops.push_back(activeY);
+			activeY += row->height();
+		}
+	}
+	if (_ngInactiveRows.empty()) {
+		_ngTotalHeight = activeY;
+		return;
+	}
+	_ngMoreBarTop = activeY;
+	auto curY = activeY + st::dialogsImportantBarHeight;
+	if (_ngInactiveExpanded) {
+		_ngInactiveTops.reserve(_ngInactiveRows.size());
+		for (const auto &row : _ngInactiveRows) {
+			_ngInactiveTops.push_back(curY);
+			curY += row->height();
+		}
+	}
+	_ngTotalHeight = curY;
+}
+
+Row *InnerWidget::ngRowAtLocalY(
+		int y,
+		int *outRowTop,
+		bool *outInMoreBar) const {
+	if (outInMoreBar) {
+		*outInMoreBar = false;
+	}
+	if (y < 0 || _ngInactiveRows.empty()) {
+		return nullptr;
+	}
+	for (auto i = 0; i < int(_ngActiveRows.size()); ++i) {
+		const auto top = _ngActiveTops[i];
+		const auto h = _ngActiveRows[i]->height();
+		if (y >= top && y < top + h) {
+			if (outRowTop) {
+				*outRowTop = top;
+			}
+			return _ngActiveRows[i].get();
+		}
+	}
+	const auto barH = st::dialogsImportantBarHeight;
+	if (y >= _ngMoreBarTop && y < _ngMoreBarTop + barH) {
+		if (outInMoreBar) {
+			*outInMoreBar = true;
+		}
+		return nullptr;
+	}
+	if (_ngInactiveExpanded) {
+		for (auto i = 0; i < int(_ngInactiveRows.size()); ++i) {
+			const auto top = _ngInactiveTops[i];
+			const auto h = _ngInactiveRows[i]->height();
+			if (y >= top && y < top + h) {
+				if (outRowTop) {
+					*outRowTop = top;
+				}
+				return _ngInactiveRows[i].get();
+			}
+		}
+	}
+	return nullptr;
+}
+
+void InnerWidget::ngPaintMoreBar(
+		Painter &p,
+		int fullWidth,
+		bool selected) const {
+	const auto barH = st::dialogsImportantBarHeight;
+	p.fillRect(0, 0, fullWidth, barH, selected ? st::dialogsBgOver : currentBg());
+	const auto count = int(_ngInactiveRows.size());
+	const auto narrow = (fullWidth < st::columnMinimalWidthLeft / 2);
+	const auto label = narrow
+		? (_ngInactiveExpanded
+			? QString::fromUtf8("▴ %1").arg(count)
+			: QString::fromUtf8("▾ %1").arg(count))
+		: (_ngInactiveExpanded
+			? QString::fromUtf8("▴ Hide inactive chats (%1)").arg(count)
+			: QString::fromUtf8("▾ More (%1 inactive chats)").arg(count));
+	p.setFont(st::semiboldFont);
+	p.setPen(st::windowActiveTextFg);
+	p.drawText(
+		QRect(
+			st::defaultDialogRow.padding.left(),
+			0,
+			fullWidth - 2 * st::defaultDialogRow.padding.left(),
+			barH),
+		narrow ? Qt::AlignCenter : (Qt::AlignLeft | Qt::AlignVCenter),
+		label);
 }
 
 void InnerWidget::leaveEventHook(QEvent *e) {
@@ -3948,6 +4133,7 @@ void InnerWidget::deselectAllRows() {
 	}
 	updateSelectedRow();
 	_collapsedSelected = -1;
+	_ngMoreSelected = false;
 	_selectedMorePosts = false;
 	_selectedChatTypeFilter = false;
 	_selected = nullptr;
@@ -4976,7 +5162,11 @@ void InnerWidget::refresh(bool toTop) {
 		} else if (_shownList->empty()) {
 			h = st::dialogsEmptyHeight;
 		} else {
-			h = dialogsOffset() + _shownList->height();
+			ngRebuildInactiveSplit();
+			h = dialogsOffset()
+				+ ((ngUseInactiveDrawer() && !_ngInactiveRows.empty())
+					? _ngTotalHeight
+					: _shownList->height());
 		}
 	} else if (_state == WidgetState::Filtered) {
 		if (_searchEmpty && !_searchEmpty->isHidden()) {
