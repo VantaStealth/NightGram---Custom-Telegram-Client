@@ -43,6 +43,12 @@ QString Settings::TempTransferDir() {
 	return dir;
 }
 
+QString Settings::CheckpointsDir() {
+	const auto dir = TempTransferDir() + u"/checkpoints"_q;
+	QDir().mkpath(dir);
+	return dir;
+}
+
 QString Settings::DefaultExtractDir() {
 	auto base = QStandardPaths::writableLocation(
 		QStandardPaths::DownloadLocation);
@@ -203,7 +209,7 @@ void Settings::setTurboTransferBoost(bool val) {
 }
 
 void Settings::setParallelTransferStreams(int val) {
-	const auto clamped = std::clamp(val, 1, 6);
+	const auto clamped = std::clamp(val, 1, 8);
 	if (_parallelTransferStreams.current() == clamped) {
 		return;
 	}
@@ -317,7 +323,7 @@ void Settings::loadFromJson(const nlohmann::json &j) {
 	_cleanupTempFiles = j.value("cleanupTempFiles", true);
 
 	_turboTransferBoost = j.value("turboTransferBoost", true);
-	_parallelTransferStreams = std::clamp(j.value("parallelTransferStreams", 3), 1, 6);
+	_parallelTransferStreams = std::clamp(j.value("parallelTransferStreams", 4), 1, 8);
 
 	_contactSignupDeleteAction = j.value("contactSignupDeleteAction", true);
 

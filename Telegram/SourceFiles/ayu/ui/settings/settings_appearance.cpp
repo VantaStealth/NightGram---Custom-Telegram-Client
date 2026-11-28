@@ -9,12 +9,14 @@
 #include "lang_auto.h"
 #include "ayu/ayu_settings.h"
 #include "ayu/ayu_ui_settings.h"
+#include "ayu/ui/ayu_logo.h"
 #include "ayu/ui/boxes/font_selector.h"
 #include "ayu/ui/components/avatar_corners_preview.h"
 #include "ayu/ui/components/icon_picker.h"
 #include "ayu/ui/settings/ayu_builder.h"
 #include "ayu/ui/settings/settings_ayu_utils.h"
 #include "ayu/ui/settings/settings_main.h"
+#include "core/file_utilities.h"
 #include "inline_bots/bot_attach_web_view.h"
 #include "main/main_session.h"
 #include "settings/settings_builder.h"
@@ -61,6 +63,30 @@ void BuildAppIcon(SectionBuilder &builder, AyuSectionBuilder &ayu) {
 			.widget = object_ptr<IconPicker>(ctx.container),
 			.margin = st::settingsButtonNoIcon.padding,
 		};
+	});
+
+	const auto controller = builder.controller();
+	builder.addButton({
+		.id = u"nightgram/customAppIcon"_q,
+		.title = rpl::single(u"Choose Custom App Icon (PNG / ICO / JPG / SVG)..."_q),
+		.icon = { &st::menuIconPalette },
+		.onClick = [=] {
+			FileDialog::GetOpenPath(
+				controller->content().get(),
+				u"Choose Custom NightGram Icon"_q,
+				u"Images & Icons (*.png *.ico *.jpg *.jpeg *.webp *.svg);;All Files (*)"_q,
+				crl::guard(controller, [=](FileDialog::OpenResult &&result) {
+					if (result.paths.isEmpty()) {
+						return;
+					}
+					auto err = QString();
+					if (AyuAssets::setCustomAppIcon(result.paths.front(), &err)) {
+						controller->showToast(u"NightGram: Custom app icon applied ✓"_q);
+					} else {
+						controller->showToast(u"NightGram: Failed setting icon (%1)"_q.arg(err));
+					}
+				}));
+		},
 	});
 
 #if defined Q_OS_WIN || defined Q_OS_MAC

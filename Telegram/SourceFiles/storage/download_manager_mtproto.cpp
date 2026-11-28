@@ -115,13 +115,13 @@ void DownloadManagerMtproto::Queue::removeSession(int index) {
 
 DownloadManagerMtproto::DcSessionBalanceData::DcSessionBalanceData()
 : maxWaitedAmount(NightGram::Settings::Instance().turboTransferBoost()
-	? (16 * kDownloadPartSize)
+	? (24 * kDownloadPartSize)
 	: kStartWaitedInSession) {
 }
 
 DownloadManagerMtproto::DcBalanceData::DcBalanceData()
 : sessions(NightGram::Settings::Instance().turboTransferBoost()
-	? 4
+	? 8
 	: kStartSessionsCount) {
 }
 
@@ -188,11 +188,14 @@ void DownloadManagerMtproto::checkSendNextAfterSuccess(MTP::DcId dcId) {
 bool DownloadManagerMtproto::trySendNextPart(MTP::DcId dcId, Queue &queue) {
 	const auto &balanceData = _balanceData[dcId];
 	const auto &sessions = balanceData.sessions;
+	const auto saturatedSentinel = NightGram::Settings::Instance().turboTransferBoost()
+		? (48 * kDownloadPartSize)
+		: kMaxWaitedInSession;
 	const auto bestIndex = [&] {
-		const auto proj = [](const DcSessionBalanceData &data) {
+		const auto proj = [&](const DcSessionBalanceData &data) {
 			return (data.requested < data.maxWaitedAmount)
 				? data.requested
-				: kMaxWaitedInSession;
+				: saturatedSentinel;
 		};
 		const auto j = ranges::min_element(sessions, ranges::less(), proj);
 		return (j->requested + kDownloadPartSize <= j->maxWaitedAmount)
@@ -260,23 +263,28 @@ void DownloadManagerMtproto::requestSucceeded(
 		return;
 	}
 
-	if (duration >= kBadRequestDurationThreshold) {
+	const auto turbo = NightGram::Settings::Instance().turboTransferBoost();
+	const auto badDurationThreshold = turbo
+		? (20 * crl::time(1000))
+		: kBadRequestDurationThreshold;
+	if (duration >= badDurationThreshold) {
 		DEBUG_LOG(("Duration too large, signaling time out."));
 		crl::on_main(this, [=] {
 			sessionTimedOut(dcId, index);
 		});
 		return;
 	}
-	const auto maxWaited = NightGram::Settings::Instance().turboTransferBoost()
-		? (32 * kDownloadPartSize)
+	const auto maxWaited = turbo
+		? (48 * kDownloadPartSize)
 		: kMaxWaitedInSession;
-	const auto maxSessions = NightGram::Settings::Instance().turboTransferBoost()
-		? 12
+	const auto maxSessions = turbo
+		? (MTP::kMaxMediaDcCount - 1)
 		: kMaxSessionsCount;
+	const auto stepParts = turbo ? 2 : 1;
 	if (amountAtRequestStart == data.maxWaitedAmount
 		&& data.maxWaitedAmount < maxWaited) {
 		data.maxWaitedAmount = std::min(
-			data.maxWaitedAmount + kDownloadPartSize,
+			data.maxWaitedAmount + stepParts * kDownloadPartSize,
 			maxWaited);
 		DEBUG_LOG(("Download (%1,%2) increased max waited amount %3."
 			).arg(dcId
@@ -284,9 +292,12 @@ void DownloadManagerMtproto::requestSucceeded(
 			).arg(data.maxWaitedAmount));
 	}
 	data.successes = std::min(data.successes + 1, kMaxTrackedSuccesses);
+	const auto requiredSuccesses = turbo
+		? std::max(1, dc.sessionRemoveTimes + 1)
+		: ((dc.sessionRemoveTimes + 1) * kRetryAddSessionSuccesses);
 	const auto notEnough = ranges::any_of(
 		dc.sessions,
-		_1 < (dc.sessionRemoveTimes + 1) * kRetryAddSessionSuccesses,
+		_1 < requiredSuccesses,
 		&DcSessionBalanceData::successes);
 	if (notEnough) {
 		return;
@@ -301,7 +312,8 @@ void DownloadManagerMtproto::requestSucceeded(
 		return;
 	}
 	const auto now = crl::now();
-	const auto delay = (dc.sessionRemoveTimes + 1) * kRetryAddSessionTimeout;
+	const auto baseDelay = turbo ? (2 * crl::time(1000)) : kRetryAddSessionTimeout;
+	const auto delay = (dc.sessionRemoveTimes + 1) * baseDelay;
 	if (dc.lastSessionRemove && now < dc.lastSessionRemove + delay) {
 		return;
 	}
@@ -364,9 +376,11 @@ void DownloadManagerMtproto::removeSession(MTP::DcId dcId) {
 	auto &session = dc.sessions.back();
 
 	// Make sure we don't send anything to that session while redirecting.
-	session.requested += kMaxWaitedInSession * kMaxSessionsCount;
+	const auto blockSentinel = std::max(kMaxWaitedInSession, 48 * kDownloadPartSize)
+		* MTP::kMaxMediaDcCount;
+	session.requested += blockSentinel;
 	queue.removeSession(index);
-	Assert(session.requested == kMaxWaitedInSession * kMaxSessionsCount);
+	Assert(session.requested == blockSentinel);
 
 	dc.sessions.pop_back();
 	api().instance().killSession(MTP::downloadDcId(dcId, index));

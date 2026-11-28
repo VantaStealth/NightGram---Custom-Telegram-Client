@@ -59,23 +59,45 @@ void AddMessageActions(
 		const auto bundleId = manifest->bundleId;
 		const auto history = item->history();
 
-		menu->addAction(
-			isFolder
-				? u"Download & Extract Folder"_q
-				: u"Download & Reassemble"_q,
-			[=, &mgr] {
-				mgr.downloadAndReassembleBundle(controller, item, false);
-			},
-			&st::menuIconDownload);
+		if (mgr.isBundleTransferActive(bundleId)) {
+			menu->addAction(
+				u"Pause Transfer (Save Checkpoint)"_q,
+				[=, &mgr] {
+					mgr.pauseTransfer(bundleId);
+				},
+				&st::menuIconCancel);
+		} else if (mgr.isBundleTransferPaused(bundleId)) {
+			menu->addAction(
+				u"Resume Transfer from Checkpoint"_q,
+				[=, &mgr] {
+					mgr.resumeTransfer(bundleId);
+				},
+				&st::menuIconDownload);
+			menu->addAction(
+				u"Discard Saved Checkpoint"_q,
+				[=, &mgr] {
+					mgr.discardTransfer(bundleId);
+				},
+				&st::menuIconDelete);
+		} else {
+			menu->addAction(
+				isFolder
+					? u"Download & Extract Folder"_q
+					: u"Download & Reassemble"_q,
+				[=, &mgr] {
+					mgr.downloadAndReassembleBundle(controller, item, false);
+				},
+				&st::menuIconDownload);
 
-		menu->addAction(
-			isFolder
-				? u"Extract Folder As..."_q
-				: u"Download & Reassemble As..."_q,
-			[=, &mgr] {
-				mgr.downloadAndReassembleBundle(controller, item, true);
-			},
-			&st::menuIconShowInFolder);
+			menu->addAction(
+				isFolder
+					? u"Extract Folder As..."_q
+					: u"Download & Reassemble As..."_q,
+				[=, &mgr] {
+					mgr.downloadAndReassembleBundle(controller, item, true);
+				},
+				&st::menuIconShowInFolder);
+		}
 
 		const auto expanded = mgr.isBundleExpanded(bundleId);
 		menu->addAction(

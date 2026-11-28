@@ -694,8 +694,8 @@ QByteArray Uploader::readDocPart(not_null<Entry*> entry) {
 bool Uploader::canAddDcIndex() const {
 	const auto count = int(_sentPerDcIndex.size());
 	const auto turbo = NightGram::Settings::Instance().turboTransferBoost();
-	const auto maxSessions = turbo ? 12 : kMaxSessionsCount;
-	if (turbo && count < 4) {
+	const auto maxSessions = turbo ? (MTP::kMaxMediaDcCount - 1) : kMaxSessionsCount;
+	if (turbo && count < 8) {
 		return true;
 	}
 	return (count < maxSessions)
@@ -812,7 +812,7 @@ auto Uploader::sendDocPart(not_null<Entry*> entry, uchar dcIndex)
 	const auto alreadySent = _sentPerDcIndex[dcIndex];
 	const auto willProbablyBeSent = entry->docPartSize;
 	const auto maxPerSession = NightGram::Settings::Instance().turboTransferBoost()
-		? (4 * 1024 * 1024)
+		? (6 * 1024 * 1024)
 		: kMaxUploadPerSession;
 	if (alreadySent + willProbablyBeSent > maxPerSession) {
 		return SendResult::DcIndexFull;
@@ -860,7 +860,10 @@ auto Uploader::sendSlicedPart(not_null<Entry*> entry, uchar dcIndex)
 	const auto itemId = entry->itemId;
 	const auto alreadySent = _sentPerDcIndex[dcIndex];
 	const auto willBeSent = entry->parts->at(entry->partsSent).size();
-	if (alreadySent + willBeSent >= kMaxUploadPerSession) {
+	const auto maxPerSession = NightGram::Settings::Instance().turboTransferBoost()
+		? (6 * 1024 * 1024)
+		: kMaxUploadPerSession;
+	if (alreadySent + willBeSent >= maxPerSession) {
 		return SendResult::DcIndexFull;
 	}
 
@@ -893,6 +896,7 @@ void Uploader::maybeSend() {
 		_stopSessionsTimer.cancel();
 	}
 
+	const auto turbo = NightGram::Settings::Instance().turboTransferBoost();
 	auto usedDcIndices = base::flat_set<uchar>();
 	while (true) {
 		const auto maybeDcIndex = chooseDcIndexForNextRequest(usedDcIndices);
@@ -913,16 +917,14 @@ void Uploader::maybeSend() {
 			}
 			// If this entry failed, we try the next one.
 		}
-		if (_sentPerDcIndex[dcIndex] >= kAcceptAsFastIfTotalAtLeast) {
+		if (!turbo && _sentPerDcIndex[dcIndex] >= kAcceptAsFastIfTotalAtLeast) {
 			usedDcIndices.emplace(dcIndex);
 		}
 	}
 	if (usedDcIndices.empty()) {
 		_nextTimer.cancel();
 	} else {
-		const auto interval = NightGram::Settings::Instance().turboTransferBoost()
-			? crl::time(30)
-			: kUploadRequestInterval;
+		const auto interval = turbo ? crl::time(10) : kUploadRequestInterval;
 		_nextTimer.callOnce(interval);
 	}
 }
@@ -1010,18 +1012,22 @@ void Uploader::partLoaded(const MTPBool &result, mtpRequestId requestId) {
 	Assert(i != end(_queue));
 	auto &entry = *i;
 
+	const auto turbo = NightGram::Settings::Instance().turboTransferBoost();
+	const auto fastThreshold = turbo ? (4 * crl::time(1000)) : kFastRequestThreshold;
+	const auto slowThreshold = turbo ? (20 * crl::time(1000)) : kSlowRequestThreshold;
+	const auto minSessions = turbo ? size_t(4) : size_t(1);
 	const auto now = crl::now();
 	const auto duration = now - request.sent;
-	const auto fast = (duration < kFastRequestThreshold);
+	const auto fast = (duration < fastThreshold);
 	const auto slowish = !fast;
-	const auto slow = (duration >= kSlowRequestThreshold);
+	const auto slow = (duration >= slowThreshold);
 
 	if (slowish) {
 		_dcIndicesWithFastRequests.clear();
 		if (slow) {
 			const auto elapsed = (now - _latestDcIndexRemoved);
 			const auto remove = (elapsed >= kWaitForNormalizeTimeout);
-			if (remove && _sentPerDcIndex.size() > 1) {
+			if (remove && _sentPerDcIndex.size() > minSessions) {
 				DEBUG_LOG(("Uploader: Slow request, removing dc index."));
 				removeDcIndex();
 				_latestDcIndexRemoved = now;

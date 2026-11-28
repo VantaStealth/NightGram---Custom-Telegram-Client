@@ -47,15 +47,17 @@ void processIcon(QString shortcut, QString iconPath) {
 
 void processLegacy(const QString &iconPath) {
 	const auto appdata = QDir::fromNativeSeparators(qgetenv("APPDATA"));
-	auto shortcut = appdata + "/Microsoft/Internet Explorer/Quick Launch/User Pinned/TaskBar/AyuGram Desktop.lnk";
-	if (!QFile::exists(shortcut)) {
-		shortcut = appdata + "/Microsoft/Internet Explorer/Quick Launch/User Pinned/TaskBar/AyuGram.lnk";
+	const auto candidates = {
+		appdata + u"/Microsoft/Internet Explorer/Quick Launch/User Pinned/TaskBar/NightGram Desktop.lnk"_q,
+		appdata + u"/Microsoft/Internet Explorer/Quick Launch/User Pinned/TaskBar/NightGram.lnk"_q,
+		appdata + u"/Microsoft/Internet Explorer/Quick Launch/User Pinned/TaskBar/AyuGram Desktop.lnk"_q,
+		appdata + u"/Microsoft/Internet Explorer/Quick Launch/User Pinned/TaskBar/AyuGram.lnk"_q,
+	};
+	for (const auto &shortcut : candidates) {
+		if (QFile::exists(shortcut)) {
+			processIcon(shortcut, iconPath);
+		}
 	}
-	if (!QFile::exists(shortcut)) {
-		return;
-	}
-
-	processIcon(shortcut, iconPath);
 }
 
 void processNewPinned(const QString &iconPath) {
@@ -140,6 +142,9 @@ void processNewShortcuts(const QString &iconPath) {
 	}
 
 	const auto shortcuts = {
+		path + u"NightGram Desktop/NightGram.lnk"_q,
+		path + u"NightGram/NightGram.lnk"_q,
+		path + u"NightGram.lnk"_q,
 		path + u"AyuGram Desktop/AyuGram.lnk"_q,
 		path + u"AyuGram/AyuGram.lnk"_q,
 		path + u"AyuGram.lnk"_q,

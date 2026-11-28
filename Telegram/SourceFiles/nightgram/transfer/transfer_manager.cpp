@@ -1,6 +1,7 @@
 #include "nightgram/transfer/transfer_manager.h"
 
 #include "apiwrap.h"
+#include "ayu/libs/json.hpp"
 #include "ayu/ui/toasts.h"
 #include "core/application.h"
 #include "core/file_utilities.h"
@@ -9,6 +10,7 @@
 #include "data/data_media_types.h"
 #include "data/data_peer.h"
 #include "data/data_session.h"
+#include "data/data_user.h"
 #include "history/history.h"
 #include "history/history_item.h"
 #include "main/main_account.h"
@@ -16,6 +18,7 @@
 #include "main/main_session.h"
 #include "nightgram/nightgram_settings.h"
 #include "nightgram/transfer/zip_utils.h"
+#include "storage/file_upload.h"
 #include "storage/storage_media_prepare.h"
 #include "styles/style_boxes.h"
 #include "ui/boxes/confirm_box.h"
@@ -27,6 +30,7 @@
 #include <QtCore/QDir>
 #include <QtCore/QFile>
 #include <QtCore/QFileInfo>
+#include <QtCore/QStorageInfo>
 #include <QtCore/QTimer>
 #include <QtCore/QUrl>
 #include <QtGui/QDesktopServices>
@@ -50,9 +54,15 @@ struct TransferManager::SplitUploadJob {
 	Api::SendOptions options;
 	QString tempDir;
 	bool deleteSourceAfter = false;
+	SplitStorageMode storageMode = SplitStorageMode::LowDiskStreaming;
+	bool preparing = false;
+	bool paused = false;
+	QString pauseReason;
 	std::vector<BundlePartRecord> records;
 	std::vector<QString> partTempPaths;
-	int nextPartToDispatch = 0;
+	std::vector<bool> partDispatched;
+	std::vector<bool> partPreSplitReady;
+	std::unordered_map<FullMsgId, int> activeUploadItems;
 	int inFlightUploads = 0;
 	int completedParts = 0;
 	bool sendingManifest = false;
@@ -68,9 +78,11 @@ struct TransferManager::BundleDownloadJob {
 	QString manifestJsonPath;
 	bool manifestJsonLoaded = false;
 	DocumentData *waitingManifestDoc = nullptr;
-	int nextPartToStart = 0;
 	int completedParts = 0;
 	bool finishing = false;
+	bool paused = false;
+	QString pauseReason;
+	std::vector<bool> partStarted;
 	std::unordered_map<DocumentData*, int> activePartDocs;
 	std::unordered_map<int, QString> partTargetPaths;
 	QStringList downloadedPartPaths;
@@ -86,6 +98,53 @@ struct TransferManager::PendingFolderExtract {
 };
 
 namespace {
+
+constexpr auto kSafetyFreeFloorBytes = int64(15) * 1024 * 1024 * 1024;
+
+[[nodiscard]] Main::Session *ResolveActiveSession() {
+	if (!Core::IsAppLaunched() || !Core::App().domain().started()) {
+		return nullptr;
+	}
+	if (const auto window = Core::App().activeWindow()) {
+		if (const auto controller = window->sessionController()) {
+			return &controller->session();
+		}
+	}
+	return Core::App().domain().active().maybeSession();
+}
+
+[[nodiscard]] PeerData *ResolvePeer(not_null<Main::Session*> session, PeerId peerId) {
+	if (peerId == session->userPeerId()) {
+		return session->user();
+	}
+	return session->data().peerLoaded(peerId);
+}
+
+struct StorageModeDecision {
+	SplitStorageMode mode = SplitStorageMode::LowDiskStreaming;
+	int64 availableBytes = -1;
+};
+
+[[nodiscard]] StorageModeDecision ChooseUploadStorageMode(
+		const QString &tempDir,
+		int64 sourceSizeBytes) {
+	QDir().mkpath(tempDir);
+	const auto storage = QStorageInfo(tempDir);
+	const auto available = storage.isValid() ? int64(storage.bytesAvailable()) : int64(-1);
+	if (available > 0
+		&& available > sourceSizeBytes
+		&& (available - sourceSizeBytes) > kSafetyFreeFloorBytes) {
+		return { SplitStorageMode::FastPreSplit, available };
+	}
+	return { SplitStorageMode::LowDiskStreaming, available };
+}
+
+[[nodiscard]] QString CheckpointPath(const QString &bundleId) {
+	return Settings::CheckpointsDir()
+		+ '/'
+		+ SanitizeFileComponent(bundleId)
+		+ u".json"_q;
+}
 
 void CleanupDirLater(const QString &dirPath) {
 	if (dirPath.isEmpty() || !Settings::Instance().cleanupTempFiles()) {
@@ -114,7 +173,9 @@ TransferManager &TransferManager::Instance() {
 
 void TransferManager::init() {
 	QDir().mkpath(Settings::TempTransferDir());
+	QDir().mkpath(Settings::CheckpointsDir());
 	QDir().mkpath(Settings::DefaultExtractDir());
+	loadCheckpointsFromDisk();
 }
 
 void TransferManager::ensureSessionHooked(not_null<Main::Session*> session) {
@@ -130,6 +191,11 @@ void TransferManager::ensureSessionHooked(not_null<Main::Session*> session) {
 		onItemIdChanged(rawSession, change.newId, change.oldId);
 	}, lifetime);
 
+	session->uploader().documentFailed(
+	) | rpl::on_next([=](FullMsgId itemId) {
+		onDocumentUploadFailed(rawSession, itemId);
+	}, lifetime);
+
 	session->data().documentLoadProgress(
 	) | rpl::on_next([=](not_null<DocumentData*> document) {
 		onDocumentLoadProgress(rawSession, document);
@@ -138,6 +204,17 @@ void TransferManager::ensureSessionHooked(not_null<Main::Session*> session) {
 
 void TransferManager::onMessageObserved(not_null<HistoryItem*> item) {
 	ensureSessionHooked(&item->history()->session());
+	if (item->isSending()) {
+		if (const auto part = ParsePartMessage(item)) {
+			if (const auto it = _uploadJobs.find(part->bundleId);
+				it != _uploadJobs.end()) {
+				const auto zeroIdx = part->partIndex - 1;
+				if (zeroIdx >= 0 && zeroIdx < it->second->totalParts) {
+					it->second->activeUploadItems[item->fullId()] = zeroIdx;
+				}
+			}
+		}
+	}
 }
 
 bool TransferManager::shouldHideMessage(not_null<HistoryItem*> item) const {
@@ -196,6 +273,19 @@ std::optional<QString> TransferManager::formatStatusText(
 		}
 	}
 	if (const auto manifest = ParseBundleManifestItem(item)) {
+		if (const auto dlIt = _downloadJobs.find(manifest->bundleId);
+			dlIt != _downloadJobs.end()) {
+			const auto &job = dlIt->second;
+			if (job->paused) {
+				const auto suffix = job->pauseReason.isEmpty()
+					? QString()
+					: (u" • "_q + job->pauseReason);
+				return u"Paused %1/%2 parts%3 • Click to resume"_q
+					.arg(job->completedParts)
+					.arg(std::max(1, job->manifest.partCount))
+					.arg(suffix);
+			}
+		}
 		const auto kindLabel = (manifest->kind == BundleKind::Folder)
 			? u"Folder"_q
 			: u"Split File"_q;
@@ -211,6 +301,399 @@ std::optional<QString> TransferManager::formatStatusText(
 		}
 	}
 	return std::nullopt;
+}
+
+std::vector<TransferSummary> TransferManager::trackedTransfers() const {
+	auto list = std::vector<TransferSummary>();
+	list.reserve(_uploadJobs.size() + _downloadJobs.size());
+	for (const auto &[id, job] : _uploadJobs) {
+		list.push_back(TransferSummary{
+			.bundleId = job->bundleId,
+			.displayName = job->displayName,
+			.isUpload = true,
+			.paused = job->paused,
+			.pauseReason = job->pauseReason,
+			.completedParts = job->completedParts,
+			.totalParts = job->totalParts,
+			.totalSize = job->totalSize,
+			.storageMode = job->storageMode,
+		});
+	}
+	for (const auto &[id, job] : _downloadJobs) {
+		list.push_back(TransferSummary{
+			.bundleId = job->manifest.bundleId,
+			.displayName = job->manifest.name,
+			.isUpload = false,
+			.paused = job->paused,
+			.pauseReason = job->pauseReason,
+			.completedParts = job->completedParts,
+			.totalParts = std::max(job->manifest.partCount, int(job->manifest.parts.size())),
+			.totalSize = job->manifest.totalSize,
+		});
+	}
+	return list;
+}
+
+bool TransferManager::isBundleTransferActive(const QString &bundleId) const {
+	if (const auto it = _uploadJobs.find(bundleId); it != _uploadJobs.end()) {
+		return !it->second->paused;
+	}
+	if (const auto it = _downloadJobs.find(bundleId); it != _downloadJobs.end()) {
+		return !it->second->paused;
+	}
+	return false;
+}
+
+bool TransferManager::isBundleTransferPaused(const QString &bundleId) const {
+	if (const auto it = _uploadJobs.find(bundleId); it != _uploadJobs.end()) {
+		return it->second->paused;
+	}
+	if (const auto it = _downloadJobs.find(bundleId); it != _downloadJobs.end()) {
+		return it->second->paused;
+	}
+	return false;
+}
+
+bool TransferManager::pauseTransfer(const QString &bundleId, const QString &reason) {
+	if (const auto it = _uploadJobs.find(bundleId); it != _uploadJobs.end()) {
+		pauseUploadJob(it->second, reason.isEmpty() ? u"Paused by user"_q : reason, true);
+		return true;
+	}
+	if (const auto it = _downloadJobs.find(bundleId); it != _downloadJobs.end()) {
+		pauseDownloadJob(it->second, reason.isEmpty() ? u"Paused by user"_q : reason, true);
+		return true;
+	}
+	return false;
+}
+
+bool TransferManager::resumeTransfer(const QString &bundleId) {
+	if (const auto it = _uploadJobs.find(bundleId); it != _uploadJobs.end()) {
+		return resumeUploadJob(it->second);
+	}
+	if (const auto it = _downloadJobs.find(bundleId); it != _downloadJobs.end()) {
+		return resumeDownloadJob(it->second);
+	}
+	return false;
+}
+
+void TransferManager::discardTransfer(const QString &bundleId) {
+	if (const auto it = _uploadJobs.find(bundleId); it != _uploadJobs.end()) {
+		const auto job = it->second;
+		job->cancelled->store(true);
+		if (job->session) {
+			for (const auto &[msgId, partIdx] : job->activeUploadItems) {
+				job->session->uploader().cancel(msgId);
+			}
+		}
+		const auto tempDir = job->tempDir;
+		const auto src = job->deleteSourceAfter ? job->sourcePath : QString();
+		_uploadJobs.erase(it);
+		removeCheckpointFile(bundleId);
+		CleanupDirLater(tempDir);
+		if (!src.isEmpty()) {
+			CleanupFileLater(src);
+		}
+		showToast(u"NightGram: Discarded upload checkpoint."_q);
+		return;
+	}
+	if (const auto it = _downloadJobs.find(bundleId); it != _downloadJobs.end()) {
+		const auto job = it->second;
+		job->cancelled->store(true);
+		if (job->waitingManifestDoc) {
+			job->waitingManifestDoc->cancel();
+		}
+		for (const auto &[doc, idx] : job->activePartDocs) {
+			doc->cancel();
+		}
+		const auto tempDir = job->tempDir;
+		const auto session = job->session ? job->session : ResolveActiveSession();
+		const auto manifestId = job->manifestId;
+		_downloadJobs.erase(it);
+		removeCheckpointFile(bundleId);
+		CleanupDirLater(tempDir);
+		if (session) {
+			_itemStates.erase(manifestId);
+			if (const auto item = session->data().message(manifestId)) {
+				session->data().requestItemViewRefresh(item);
+				session->data().requestItemRepaint(item);
+			}
+		}
+		showToast(u"NightGram: Discarded download checkpoint."_q);
+	}
+}
+
+int TransferManager::pauseAllTransfers() {
+	auto count = 0;
+	for (const auto &[id, job] : _uploadJobs) {
+		if (!job->paused) {
+			pauseUploadJob(job, u"Paused by user"_q, false);
+			++count;
+		}
+	}
+	for (const auto &[id, job] : _downloadJobs) {
+		if (!job->paused) {
+			pauseDownloadJob(job, u"Paused by user"_q, false);
+			++count;
+		}
+	}
+	return count;
+}
+
+int TransferManager::resumeAllTransfers() {
+	auto count = 0;
+	auto uploadIds = QStringList();
+	for (const auto &[id, job] : _uploadJobs) {
+		if (job->paused) {
+			uploadIds.push_back(id);
+		}
+	}
+	for (const auto &id : uploadIds) {
+		if (resumeTransfer(id)) {
+			++count;
+		}
+	}
+	auto downloadIds = QStringList();
+	for (const auto &[id, job] : _downloadJobs) {
+		if (job->paused) {
+			downloadIds.push_back(id);
+		}
+	}
+	for (const auto &id : downloadIds) {
+		if (resumeTransfer(id)) {
+			++count;
+		}
+	}
+	return count;
+}
+
+void TransferManager::saveUploadCheckpoint(
+		const std::shared_ptr<SplitUploadJob> &job) const {
+	if (!job || job->bundleId.isEmpty()) {
+		return;
+	}
+	auto records = nlohmann::json::array();
+	for (auto i = 0; i < int(job->records.size()); ++i) {
+		const auto &r = job->records[i];
+		const auto preReady = (i < int(job->partPreSplitReady.size()))
+			&& job->partPreSplitReady[i];
+		records.push_back({
+			{ "index", r.index },
+			{ "size", r.size },
+			{ "sha256", r.sha256.toStdString() },
+			{ "msgId", int64(r.msgId.bare) },
+			{ "fileName", r.fileName.toStdString() },
+			{ "preSplitReady", preReady },
+		});
+	}
+	const auto j = nlohmann::json{
+		{ "type", "upload" },
+		{ "version", 1 },
+		{ "bundleId", job->bundleId.toStdString() },
+		{ "peerId", uint64(job->peerId.value) },
+		{ "kind", job->kind == BundleKind::Folder ? "folder" : "file" },
+		{ "displayName", job->displayName.toStdString() },
+		{ "sourcePath", job->sourcePath.toStdString() },
+		{ "totalSize", job->totalSize },
+		{ "partSizeBytes", job->partSizeBytes },
+		{ "totalParts", job->totalParts },
+		{ "totalSha256", job->totalSha256.toStdString() },
+		{ "userCaption", job->userCaption.toStdString() },
+		{ "tempDir", job->tempDir.toStdString() },
+		{ "deleteSourceAfter", job->deleteSourceAfter },
+		{ "storageMode", job->storageMode == SplitStorageMode::FastPreSplit ? "presplit" : "streaming" },
+		{ "paused", job->paused },
+		{ "pauseReason", job->pauseReason.toStdString() },
+		{ "records", std::move(records) },
+	};
+	const auto path = CheckpointPath(job->bundleId);
+	QDir().mkpath(Settings::CheckpointsDir());
+	auto file = QFile(path);
+	if (file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+		const auto dump = j.dump(2);
+		file.write(dump.data(), qint64(dump.size()));
+	}
+}
+
+void TransferManager::saveDownloadCheckpoint(
+		const std::shared_ptr<BundleDownloadJob> &job) const {
+	if (!job || job->manifest.bundleId.isEmpty()) {
+		return;
+	}
+	auto parts = nlohmann::json::array();
+	for (const auto &r : job->manifest.parts) {
+		parts.push_back({
+			{ "index", r.index },
+			{ "size", r.size },
+			{ "sha256", r.sha256.toStdString() },
+			{ "msgId", int64(r.msgId.bare) },
+			{ "fileName", r.fileName.toStdString() },
+		});
+	}
+	auto downloaded = nlohmann::json::array();
+	for (const auto &p : job->downloadedPartPaths) {
+		downloaded.push_back(p.toStdString());
+	}
+	const auto j = nlohmann::json{
+		{ "type", "download" },
+		{ "version", 1 },
+		{ "bundleId", job->manifest.bundleId.toStdString() },
+		{ "peerId", uint64(job->manifestId.peer.value) },
+		{ "manifestMsgId", int64(job->manifestId.msg.bare) },
+		{ "kind", job->manifest.kind == BundleKind::Folder ? "folder" : "file" },
+		{ "displayName", job->manifest.name.toStdString() },
+		{ "totalSize", job->manifest.totalSize },
+		{ "partCount", job->manifest.partCount },
+		{ "sha256", job->manifest.sha256.toStdString() },
+		{ "destParentDir", job->destParentDir.toStdString() },
+		{ "tempDir", job->tempDir.toStdString() },
+		{ "manifestJsonLoaded", job->manifestJsonLoaded },
+		{ "paused", job->paused },
+		{ "pauseReason", job->pauseReason.toStdString() },
+		{ "parts", std::move(parts) },
+		{ "downloadedPartPaths", std::move(downloaded) },
+	};
+	const auto path = CheckpointPath(job->manifest.bundleId);
+	QDir().mkpath(Settings::CheckpointsDir());
+	auto file = QFile(path);
+	if (file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+		const auto dump = j.dump(2);
+		file.write(dump.data(), qint64(dump.size()));
+	}
+}
+
+void TransferManager::removeCheckpointFile(const QString &bundleId) const {
+	if (bundleId.isEmpty()) {
+		return;
+	}
+	QFile::remove(CheckpointPath(bundleId));
+}
+
+void TransferManager::loadCheckpointsFromDisk() {
+	const auto dir = QDir(Settings::CheckpointsDir());
+	const auto entries = dir.entryInfoList(
+		{ u"*.json"_q },
+		QDir::Files | QDir::Readable,
+		QDir::Name);
+	for (const auto &fi : entries) {
+		auto file = QFile(fi.absoluteFilePath());
+		if (!file.open(QIODevice::ReadOnly)) {
+			continue;
+		}
+		const auto raw = file.readAll();
+		try {
+			const auto j = nlohmann::json::parse(raw.constData(), raw.constData() + raw.size());
+			const auto type = j.value("type", std::string());
+			if (type == "upload") {
+				auto job = std::make_shared<SplitUploadJob>();
+				job->bundleId = QString::fromStdString(j.value("bundleId", std::string()));
+				job->peerId = PeerId(j.value("peerId", uint64(0)));
+				job->kind = (j.value("kind", std::string("file")) == "folder")
+					? BundleKind::Folder
+					: BundleKind::File;
+				job->displayName = QString::fromStdString(j.value("displayName", std::string()));
+				job->sourcePath = QString::fromStdString(j.value("sourcePath", std::string()));
+				job->totalSize = j.value("totalSize", int64(0));
+				job->partSizeBytes = j.value("partSizeBytes", int64(0));
+				job->totalParts = j.value("totalParts", 0);
+				job->totalSha256 = QString::fromStdString(j.value("totalSha256", std::string()));
+				job->userCaption = QString::fromStdString(j.value("userCaption", std::string()));
+				job->tempDir = QString::fromStdString(j.value("tempDir", std::string()));
+				job->deleteSourceAfter = j.value("deleteSourceAfter", false);
+				job->storageMode = (j.value("storageMode", std::string("streaming")) == "presplit")
+					? SplitStorageMode::FastPreSplit
+					: SplitStorageMode::LowDiskStreaming;
+				job->paused = true;
+				job->pauseReason = QString::fromStdString(
+					j.value("pauseReason", std::string("Paused (saved checkpoint)")));
+				if (job->pauseReason.isEmpty()) {
+					job->pauseReason = u"Saved checkpoint"_q;
+				}
+				if (job->bundleId.isEmpty() || job->totalParts <= 0) {
+					continue;
+				}
+				job->records.resize(job->totalParts);
+				job->partTempPaths.resize(job->totalParts);
+				job->partDispatched.assign(job->totalParts, false);
+				job->partPreSplitReady.assign(job->totalParts, false);
+				if (j.contains("records") && j["records"].is_array()) {
+					const auto &arr = j["records"];
+					for (auto i = 0; i < int(arr.size()) && i < job->totalParts; ++i) {
+						const auto &r = arr[i];
+						job->records[i] = BundlePartRecord{
+							.index = r.value("index", i + 1),
+							.size = r.value("size", int64(0)),
+							.sha256 = QString::fromStdString(r.value("sha256", std::string())),
+							.msgId = MsgId(r.value("msgId", int64(0))),
+							.fileName = QString::fromStdString(r.value("fileName", std::string())),
+						};
+						job->partTempPaths[i] = QDir(job->tempDir).absoluteFilePath(
+							job->records[i].fileName);
+						if (job->records[i].msgId.bare > 0) {
+							++job->completedParts;
+							job->partDispatched[i] = true;
+						} else if (r.value("preSplitReady", false)
+							&& QFileInfo::exists(job->partTempPaths[i])) {
+							job->partPreSplitReady[i] = true;
+						}
+					}
+				}
+				_uploadJobs.emplace(job->bundleId, std::move(job));
+			} else if (type == "download") {
+				auto job = std::make_shared<BundleDownloadJob>();
+				job->manifest.version = 1;
+				job->manifest.bundleId = QString::fromStdString(j.value("bundleId", std::string()));
+				job->manifestId = FullMsgId(
+					PeerId(j.value("peerId", uint64(0))),
+					MsgId(j.value("manifestMsgId", int64(0))));
+				job->manifest.kind = (j.value("kind", std::string("file")) == "folder")
+					? BundleKind::Folder
+					: BundleKind::File;
+				job->manifest.name = QString::fromStdString(j.value("displayName", std::string()));
+				job->manifest.totalSize = j.value("totalSize", int64(0));
+				job->manifest.partCount = j.value("partCount", 0);
+				job->manifest.sha256 = QString::fromStdString(j.value("sha256", std::string()));
+				job->destParentDir = QString::fromStdString(j.value("destParentDir", std::string()));
+				job->tempDir = QString::fromStdString(j.value("tempDir", std::string()));
+				job->manifestJsonLoaded = j.value("manifestJsonLoaded", false);
+				job->paused = true;
+				job->pauseReason = QString::fromStdString(
+					j.value("pauseReason", std::string("Saved checkpoint")));
+				if (job->pauseReason.isEmpty()) {
+					job->pauseReason = u"Saved checkpoint"_q;
+				}
+				if (job->manifest.bundleId.isEmpty()) {
+					continue;
+				}
+				if (j.contains("parts") && j["parts"].is_array()) {
+					for (const auto &r : j["parts"]) {
+						job->manifest.parts.push_back(BundlePartRecord{
+							.index = r.value("index", int(job->manifest.parts.size()) + 1),
+							.size = r.value("size", int64(0)),
+							.sha256 = QString::fromStdString(r.value("sha256", std::string())),
+							.msgId = MsgId(r.value("msgId", int64(0))),
+							.fileName = QString::fromStdString(r.value("fileName", std::string())),
+						});
+					}
+				}
+				const auto count = int(job->manifest.parts.size());
+				job->downloadedPartPaths = QStringList(count);
+				job->partStarted.assign(count, false);
+				if (j.contains("downloadedPartPaths") && j["downloadedPartPaths"].is_array()) {
+					const auto &arr = j["downloadedPartPaths"];
+					for (auto i = 0; i < int(arr.size()) && i < count; ++i) {
+						const auto path = QString::fromStdString(arr[i].get<std::string>());
+						if (!path.isEmpty() && QFileInfo::exists(path)) {
+							job->downloadedPartPaths[i] = path;
+							job->partStarted[i] = true;
+							++job->completedParts;
+						}
+					}
+				}
+				_downloadJobs.emplace(job->manifest.bundleId, std::move(job));
+			}
+		} catch (...) {
+		}
+	}
 }
 
 void TransferManager::chooseAndSendFolder(
@@ -256,7 +739,7 @@ void TransferManager::sendFolder(
 				showToast(u"NightGram: Failed packing folder (%1)"_q.arg(packed.error));
 				return;
 			}
-			const auto peer = session->data().peerLoaded(peerId);
+			const auto peer = ResolvePeer(session, peerId);
 			if (!peer) {
 				CleanupDirLater(jobDir);
 				return;
@@ -266,8 +749,6 @@ void TransferManager::sendFolder(
 			const auto limitBytes = settings.splitThresholdBytes();
 
 			if (settings.autoSplitLargeFiles() && packed.zipSize > limitBytes) {
-				showToast(u"NightGram: Folder archive is %1 — streaming split upload..."_q
-					.arg(FormatHumanSize(packed.zipSize)));
 				startSplitArtifactUpload(
 					targetHistory,
 					packed.zipPath,
@@ -337,11 +818,6 @@ bool TransferManager::sendFileAutoSplit(
 		return true;
 	}
 
-	showToast(u"NightGram: \"%1\" (%2) exceeds %3 MB — streaming split upload..."_q
-		.arg(info.fileName())
-		.arg(FormatHumanSize(info.size()))
-		.arg(settings.splitThresholdMb()));
-
 	startSplitArtifactUpload(
 		history,
 		info.absoluteFilePath(),
@@ -377,6 +853,8 @@ void TransferManager::startSplitArtifactUpload(
 	const auto jobDir = Settings::TempTransferDir() + u"/up_"_q + bundleId;
 	QDir().mkpath(jobDir);
 
+	const auto decision = ChooseUploadStorageMode(jobDir, totalSize);
+
 	auto job = std::make_shared<SplitUploadJob>();
 	job->session = session;
 	job->peerId = history->peer->id;
@@ -391,8 +869,12 @@ void TransferManager::startSplitArtifactUpload(
 	job->options = options;
 	job->tempDir = jobDir;
 	job->deleteSourceAfter = deleteSourceAfter;
+	job->storageMode = decision.mode;
+	job->preparing = true;
 	job->records.resize(totalParts);
 	job->partTempPaths.resize(totalParts);
+	job->partDispatched.assign(totalParts, false);
+	job->partPreSplitReady.assign(totalParts, false);
 
 	const auto safeBase = SanitizeFileComponent(displayName);
 	for (auto i = 0; i < totalParts; ++i) {
@@ -412,33 +894,131 @@ void TransferManager::startSplitArtifactUpload(
 		job->partTempPaths[i] = QDir(jobDir).absoluteFilePath(partName);
 	}
 	_uploadJobs.emplace(bundleId, job);
+	saveUploadCheckpoint(job);
 
-	// Compute whole-file SHA-256 asynchronously in streaming 4MB chunks when enabled,
-	// then dispatch parallel on-demand slices (tiny temp disk footprint even for 100GB+).
+	const auto freeLabel = (decision.availableBytes > 0)
+		? FormatHumanSize(decision.availableBytes)
+		: u"unknown"_q;
+	if (decision.mode == SplitStorageMode::FastPreSplit) {
+		showToast(u"NightGram: Fast Pre-Split \"%1\" (%2, %3 parts • %4 free)..."_q
+			.arg(displayName, FormatHumanSize(totalSize))
+			.arg(totalParts)
+			.arg(freeLabel));
+		crl::async([=] {
+			auto splitRes = SplitFileIntoParts(
+				sourcePath,
+				jobDir,
+				safeBase,
+				bundleId,
+				partBytes,
+				nullptr,
+				job->cancelled);
+			crl::on_main([=] {
+				job->preparing = false;
+				if (job->cancelled->load()) {
+					_uploadJobs.erase(bundleId);
+					removeCheckpointFile(bundleId);
+					CleanupDirLater(jobDir);
+					return;
+				}
+				if (!splitRes.ok || int(splitRes.parts.size()) != job->totalParts) {
+					job->storageMode = SplitStorageMode::LowDiskStreaming;
+					pauseUploadJob(
+						job,
+						u"Pre-split interrupted (%1)"_q.arg(splitRes.error),
+						true);
+					return;
+				}
+				job->totalSha256 = splitRes.totalSha256;
+				for (auto i = 0; i < job->totalParts; ++i) {
+					job->records[i].sha256 = splitRes.parts[i].sha256;
+					job->records[i].fileName = splitRes.parts[i].fileName;
+					job->partTempPaths[i] = splitRes.parts[i].filePath;
+					job->partPreSplitReady[i] = true;
+				}
+				saveUploadCheckpoint(job);
+				if (!job->paused) {
+					uploadNextPart(job);
+				}
+			});
+		});
+		return;
+	}
+
+	showToast(u"NightGram: Low-Disk Streaming \"%1\" (%2, %3 parts • %4 free, keeping 15 GB floor)..."_q
+		.arg(displayName, FormatHumanSize(totalSize))
+		.arg(totalParts)
+		.arg(freeLabel));
+
 	const auto computeHash = Settings::Instance().verifyBundleChecksums();
 	crl::async([=] {
 		const auto sha = computeHash
 			? ComputeFileSha256(sourcePath, nullptr, job->cancelled)
 			: QString();
 		crl::on_main([=] {
+			job->preparing = false;
 			if (job->cancelled->load()) {
 				_uploadJobs.erase(bundleId);
+				removeCheckpointFile(bundleId);
 				CleanupDirLater(jobDir);
 				return;
 			}
 			job->totalSha256 = sha;
-			const auto streams = Settings::Instance().parallelTransferStreams();
-			showToast(u"NightGram: Uploading \"%1\" (%2 parts, %3 parallel streams)..."_q
-				.arg(job->displayName)
-				.arg(job->totalParts)
-				.arg(streams));
-			uploadNextPart(job);
+			saveUploadCheckpoint(job);
+			if (!job->paused) {
+				uploadNextPart(job);
+			}
 		});
 	});
 }
 
+void TransferManager::dispatchPreparedPartFile(
+		const std::shared_ptr<SplitUploadJob> &job,
+		int partIdx) {
+	if (!job || !job->session || job->cancelled->load() || job->paused) {
+		if (job && partIdx >= 0 && partIdx < job->totalParts) {
+			job->partDispatched[partIdx] = false;
+			job->inFlightUploads = std::max(0, job->inFlightUploads - 1);
+		}
+		return;
+	}
+	const auto peer = ResolvePeer(job->session, job->peerId);
+	if (!peer) {
+		job->partDispatched[partIdx] = false;
+		job->inFlightUploads = std::max(0, job->inFlightUploads - 1);
+		pauseUploadJob(job, u"Target chat unavailable"_q, true);
+		return;
+	}
+	const auto outPath = job->partTempPaths[partIdx];
+	const auto history = peer->owner().history(peer);
+	auto list = Storage::PrepareMediaList(
+		QStringList{ outPath },
+		st::sendMediaPreviewSize,
+		job->session->premium());
+	if (list.files.empty()) {
+		job->partDispatched[partIdx] = false;
+		job->inFlightUploads = std::max(0, job->inFlightUploads - 1);
+		pauseUploadJob(job, u"Failed preparing part %1"_q.arg(partIdx + 1), true);
+		return;
+	}
+	list.files[0].displayName = job->records[partIdx].fileName;
+	list.files[0].caption = TextWithTags{
+		BuildPartCaption(job->bundleId, partIdx + 1, job->totalParts),
+	};
+
+	auto partOptions = job->options;
+	partOptions.silent = true;
+	auto action = Api::SendAction(history, partOptions);
+	action.clearDraft = false;
+	job->session->api().sendFiles(
+		std::move(list),
+		SendMediaType::File,
+		nullptr,
+		action);
+}
+
 void TransferManager::uploadNextPart(const std::shared_ptr<SplitUploadJob> &job) {
-	if (!job || !job->session || job->cancelled->load()) {
+	if (!job || !job->session || job->cancelled->load() || job->paused || job->preparing) {
 		return;
 	}
 	if (job->completedParts >= job->totalParts) {
@@ -448,16 +1028,32 @@ void TransferManager::uploadNextPart(const std::shared_ptr<SplitUploadJob> &job)
 	const auto maxConcurrent = std::clamp(
 		Settings::Instance().parallelTransferStreams(),
 		1,
-		6);
+		8);
 
-	while (job->inFlightUploads < maxConcurrent
-		&& job->nextPartToDispatch < job->totalParts) {
-		const auto idx = job->nextPartToDispatch++;
+	while (job->inFlightUploads < maxConcurrent) {
+		auto nextIdx = -1;
+		for (auto i = 0; i < job->totalParts; ++i) {
+			if (job->records[i].msgId.bare == 0 && !job->partDispatched[i]) {
+				nextIdx = i;
+				break;
+			}
+		}
+		if (nextIdx < 0) {
+			break;
+		}
+		job->partDispatched[nextIdx] = true;
 		++job->inFlightUploads;
 
-		const auto offset = int64(idx) * job->partSizeBytes;
-		const auto len = job->records[idx].size;
-		const auto outPath = job->partTempPaths[idx];
+		const auto outPath = job->partTempPaths[nextIdx];
+		if (job->partPreSplitReady[nextIdx]
+			&& QFileInfo::exists(outPath)
+			&& QFileInfo(outPath).size() == job->records[nextIdx].size) {
+			dispatchPreparedPartFile(job, nextIdx);
+			continue;
+		}
+
+		const auto offset = int64(nextIdx) * job->partSizeBytes;
+		const auto len = job->records[nextIdx].size;
 		const auto srcPath = job->sourcePath;
 
 		crl::async([=] {
@@ -472,72 +1068,134 @@ void TransferManager::uploadNextPart(const std::shared_ptr<SplitUploadJob> &job)
 				&err,
 				job->cancelled);
 			crl::on_main([=] {
-				if (!ok || job->cancelled->load() || !job->session) {
-					job->cancelled->store(true);
-					_uploadJobs.erase(job->bundleId);
-					CleanupDirLater(job->tempDir);
-					if (job->deleteSourceAfter) {
-						CleanupFileLater(job->sourcePath);
-					}
-					if (!err.isEmpty()) {
-						showToast(u"NightGram: Split slice failed (%1)"_q.arg(err));
-					}
+				if (job->cancelled->load()) {
 					return;
 				}
-				job->records[idx].sha256 = partSha;
-
-				const auto peer = job->session->data().peerLoaded(job->peerId);
-				if (!peer) {
-					job->cancelled->store(true);
-					_uploadJobs.erase(job->bundleId);
-					CleanupDirLater(job->tempDir);
+				if (!ok || !job->session) {
+					job->partDispatched[nextIdx] = false;
+					job->inFlightUploads = std::max(0, job->inFlightUploads - 1);
+					pauseUploadJob(
+						job,
+						err.isEmpty() ? u"Slice interrupted"_q : err,
+						true);
 					return;
 				}
-				const auto history = peer->owner().history(peer);
-				auto list = Storage::PrepareMediaList(
-					QStringList{ outPath },
-					st::sendMediaPreviewSize,
-					job->session->premium());
-				if (list.files.empty()) {
-					job->cancelled->store(true);
-					_uploadJobs.erase(job->bundleId);
-					CleanupDirLater(job->tempDir);
+				job->records[nextIdx].sha256 = partSha;
+				job->partPreSplitReady[nextIdx] = true;
+				if (job->paused) {
+					job->partDispatched[nextIdx] = false;
+					job->inFlightUploads = std::max(0, job->inFlightUploads - 1);
+					saveUploadCheckpoint(job);
 					return;
 				}
-				list.files[0].displayName = job->records[idx].fileName;
-				list.files[0].caption = TextWithTags{
-					BuildPartCaption(job->bundleId, idx + 1, job->totalParts),
-				};
-
-				auto partOptions = job->options;
-				partOptions.silent = true;
-				auto action = Api::SendAction(history, partOptions);
-				action.clearDraft = false;
-				job->session->api().sendFiles(
-					std::move(list),
-					SendMediaType::File,
-					nullptr,
-					action);
+				dispatchPreparedPartFile(job, nextIdx);
 			});
 		});
 	}
 }
 
+void TransferManager::pauseUploadJob(
+		const std::shared_ptr<SplitUploadJob> &job,
+		const QString &reason,
+		bool notifyUser) {
+	if (!job || job->cancelled->load()) {
+		return;
+	}
+	const auto wasPaused = job->paused;
+	job->paused = true;
+	job->pauseReason = reason;
+	job->sendingManifest = false;
+
+	if (job->session) {
+		const auto activeCopy = job->activeUploadItems;
+		job->activeUploadItems.clear();
+		for (const auto &[msgId, partIdx] : activeCopy) {
+			job->session->uploader().cancel(msgId);
+			if (partIdx >= 0
+				&& partIdx < job->totalParts
+				&& job->records[partIdx].msgId.bare == 0) {
+				job->partDispatched[partIdx] = false;
+			}
+		}
+	}
+	for (auto i = 0; i < job->totalParts; ++i) {
+		if (job->records[i].msgId.bare == 0) {
+			job->partDispatched[i] = false;
+		}
+	}
+	job->inFlightUploads = 0;
+	saveUploadCheckpoint(job);
+
+	if (notifyUser && !wasPaused) {
+		showToast(u"NightGram: Upload paused \"%1\" (%2/%3 parts • %4)"_q
+			.arg(job->displayName)
+			.arg(job->completedParts)
+			.arg(job->totalParts)
+			.arg(reason));
+	}
+}
+
+bool TransferManager::resumeUploadJob(const std::shared_ptr<SplitUploadJob> &job) {
+	if (!job || job->cancelled->load()) {
+		return false;
+	}
+	if (!job->session) {
+		job->session = ResolveActiveSession();
+	}
+	if (!job->session) {
+		showToast(u"NightGram: Sign in first to resume \"%1\"."_q.arg(job->displayName));
+		return false;
+	}
+	ensureSessionHooked(job->session);
+
+	if (!ResolvePeer(job->session, job->peerId)) {
+		showToast(u"NightGram: Open the target chat once so NightGram can resume \"%1\"."_q
+			.arg(job->displayName));
+		return false;
+	}
+	auto needsSource = false;
+	for (auto i = 0; i < job->totalParts; ++i) {
+		if (job->records[i].msgId.bare == 0) {
+			const auto ready = job->partPreSplitReady[i]
+				&& QFileInfo::exists(job->partTempPaths[i])
+				&& QFileInfo(job->partTempPaths[i]).size() == job->records[i].size;
+			if (!ready) {
+				needsSource = true;
+				break;
+			}
+		}
+	}
+	if (needsSource && !QFileInfo::exists(job->sourcePath)) {
+		showToast(u"NightGram: Source file missing (%1) — cannot resume."_q.arg(job->sourcePath));
+		return false;
+	}
+
+	QDir().mkpath(job->tempDir);
+	job->paused = false;
+	job->pauseReason.clear();
+	job->inFlightUploads = 0;
+	for (auto i = 0; i < job->totalParts; ++i) {
+		job->partDispatched[i] = (job->records[i].msgId.bare > 0);
+	}
+	saveUploadCheckpoint(job);
+	showToast(u"NightGram: Resuming upload \"%1\" (%2/%3 parts done)..."_q
+		.arg(job->displayName)
+		.arg(job->completedParts)
+		.arg(job->totalParts));
+	uploadNextPart(job);
+	return true;
+}
+
 void TransferManager::sendManifestForJob(const std::shared_ptr<SplitUploadJob> &job) {
-	if (!job || !job->session || job->sendingManifest) {
+	if (!job || !job->session || job->sendingManifest || job->paused) {
 		return;
 	}
 	job->sendingManifest = true;
 
-	if (job->deleteSourceAfter) {
-		CleanupFileLater(job->sourcePath);
-		CleanupDirLater(QFileInfo(job->sourcePath).absolutePath());
-	}
-
-	const auto peer = job->session->data().peerLoaded(job->peerId);
+	const auto peer = ResolvePeer(job->session, job->peerId);
 	if (!peer) {
-		_uploadJobs.erase(job->bundleId);
-		CleanupDirLater(job->tempDir);
+		job->sendingManifest = false;
+		pauseUploadJob(job, u"Target chat unavailable"_q, true);
 		return;
 	}
 
@@ -555,13 +1213,13 @@ void TransferManager::sendManifestForJob(const std::shared_ptr<SplitUploadJob> &
 
 	const auto manifestFileName = SanitizeFileComponent(job->displayName)
 		+ QLatin1String(kBundleManifestSuffix);
+	QDir().mkpath(job->tempDir);
 	const auto manifestPath = job->tempDir + '/' + manifestFileName;
 	{
 		auto f = QFile(manifestPath);
 		if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-			_uploadJobs.erase(job->bundleId);
-			CleanupDirLater(job->tempDir);
-			showToast(u"NightGram: Failed writing bundle manifest."_q);
+			job->sendingManifest = false;
+			pauseUploadJob(job, u"Failed writing manifest"_q, true);
 			return;
 		}
 		f.write(SerializeManifestJson(manifest));
@@ -572,8 +1230,8 @@ void TransferManager::sendManifestForJob(const std::shared_ptr<SplitUploadJob> &
 		st::sendMediaPreviewSize,
 		job->session->premium());
 	if (list.files.empty()) {
-		_uploadJobs.erase(job->bundleId);
-		CleanupDirLater(job->tempDir);
+		job->sendingManifest = false;
+		pauseUploadJob(job, u"Failed preparing manifest"_q, true);
 		return;
 	}
 	list.files[0].displayName = manifestFileName;
@@ -589,10 +1247,44 @@ void TransferManager::sendManifestForJob(const std::shared_ptr<SplitUploadJob> &
 		action);
 }
 
+void TransferManager::onDocumentUploadFailed(
+		not_null<Main::Session*> session,
+		FullMsgId itemId) {
+	const auto item = session->data().message(itemId);
+	if (!item) {
+		return;
+	}
+	if (const auto part = ParsePartMessage(item)) {
+		if (const auto it = _uploadJobs.find(part->bundleId);
+			it != _uploadJobs.end()) {
+			const auto job = it->second;
+			job->activeUploadItems.erase(itemId);
+			if (!job->paused && !job->cancelled->load()) {
+				pauseUploadJob(
+					job,
+					u"Network interrupted at part %1/%2"_q
+						.arg(part->partIndex)
+						.arg(part->partCount),
+					true);
+			}
+		}
+		return;
+	}
+	if (const auto manifest = ParseBundleManifestItem(item)) {
+		if (const auto it = _uploadJobs.find(manifest->bundleId);
+			it != _uploadJobs.end()) {
+			const auto job = it->second;
+			if (!job->paused && !job->cancelled->load()) {
+				pauseUploadJob(job, u"Manifest upload interrupted"_q, true);
+			}
+		}
+	}
+}
+
 void TransferManager::onItemIdChanged(
 		not_null<Main::Session*> session,
 		FullMsgId newId,
-		MsgId) {
+		MsgId oldId) {
 	const auto item = session->data().message(newId);
 	if (!item) {
 		return;
@@ -601,19 +1293,25 @@ void TransferManager::onItemIdChanged(
 		const auto it = _uploadJobs.find(part->bundleId);
 		if (it != _uploadJobs.end()) {
 			const auto job = it->second;
+			job->activeUploadItems.erase(FullMsgId(newId.peer, oldId));
 			const auto zeroIdx = part->partIndex - 1;
 			if (zeroIdx >= 0
 				&& zeroIdx < int(job->records.size())
 				&& job->records[zeroIdx].msgId.bare == 0) {
 				job->records[zeroIdx].msgId = newId.msg;
+				job->partDispatched[zeroIdx] = true;
+				job->partPreSplitReady[zeroIdx] = false;
 				++job->completedParts;
 				job->inFlightUploads = std::max(0, job->inFlightUploads - 1);
 				CleanupFileLater(job->partTempPaths[zeroIdx]);
+				saveUploadCheckpoint(job);
 			}
 			item->history()->forceFullResize();
-			QTimer::singleShot(150, [this, job] {
-				uploadNextPart(job);
-			});
+			if (!job->paused) {
+				QTimer::singleShot(100, [this, job] {
+					uploadNextPart(job);
+				});
+			}
 		}
 		return;
 	}
@@ -621,10 +1319,16 @@ void TransferManager::onItemIdChanged(
 	if (const auto manifest = ParseBundleManifestItem(item)) {
 		const auto it = _uploadJobs.find(manifest->bundleId);
 		if (it != _uploadJobs.end()) {
-			const auto tempDir = it->second->tempDir;
-			const auto name = it->second->displayName;
-			const auto count = it->second->records.size();
+			const auto job = it->second;
+			const auto tempDir = job->tempDir;
+			const auto name = job->displayName;
+			const auto count = job->records.size();
+			if (job->deleteSourceAfter) {
+				CleanupFileLater(job->sourcePath);
+				CleanupDirLater(QFileInfo(job->sourcePath).absolutePath());
+			}
 			_uploadJobs.erase(it);
+			removeCheckpointFile(manifest->bundleId);
 			CleanupDirLater(tempDir);
 			item->history()->forceFullResize();
 			showToast(u"NightGram: Sent \"%1\" (%2 parts unified) ✓"_q
@@ -643,7 +1347,18 @@ bool TransferManager::handleDocumentOpenOrSave(
 	}
 	ensureSessionHooked(&item->history()->session());
 
-	if (ParseBundleManifestItem(item).has_value()) {
+	if (const auto manifest = ParseBundleManifestItem(item)) {
+		if (const auto dlIt = _downloadJobs.find(manifest->bundleId);
+			dlIt != _downloadJobs.end()) {
+			if (dlIt->second->paused) {
+				dlIt->second->session = &item->history()->session();
+				dlIt->second->manifestId = item->fullId();
+				resumeDownloadJob(dlIt->second);
+			} else {
+				pauseDownloadJob(dlIt->second, u"Paused by user"_q, true);
+			}
+			return true;
+		}
 		if (const auto it = _itemStates.find(item->fullId()); it != _itemStates.end()) {
 			if (!it->second.active && !it->second.completedPath.isEmpty()
 				&& QFileInfo::exists(it->second.completedPath)) {
@@ -679,7 +1394,13 @@ void TransferManager::downloadAndReassembleBundle(
 	if (!parsed) {
 		return;
 	}
-	if (_downloadJobs.contains(parsed->bundleId)) {
+	if (const auto it = _downloadJobs.find(parsed->bundleId); it != _downloadJobs.end()) {
+		if (it->second->paused) {
+			it->second->session = &manifestItem->history()->session();
+			it->second->manifestId = manifestItem->fullId();
+			resumeDownloadJob(it->second);
+			return;
+		}
 		showToast(u"NightGram: Already downloading \"%1\"."_q.arg(parsed->name));
 		return;
 	}
@@ -740,30 +1461,146 @@ void TransferManager::startBundleDownloadToDir(
 			} else {
 				job->manifestJsonPath = job->tempDir + u"/manifest.json"_q;
 				job->waitingManifestDoc = doc;
+				saveDownloadCheckpoint(job);
 				doc->save(job->manifestId, job->manifestJsonPath);
 				return;
 			}
 		}
 	}
 
-	job->downloadedPartPaths = QStringList(int(job->manifest.parts.size()));
+	const auto count = int(job->manifest.parts.size());
+	job->downloadedPartPaths = QStringList(count);
+	job->partStarted.assign(count, false);
+	saveDownloadCheckpoint(job);
 	advanceBundleDownload(job);
+}
+
+void TransferManager::pauseDownloadJob(
+		const std::shared_ptr<BundleDownloadJob> &job,
+		const QString &reason,
+		bool notifyUser) {
+	if (!job || job->cancelled->load() || job->finishing) {
+		return;
+	}
+	const auto wasPaused = job->paused;
+	job->paused = true;
+	job->pauseReason = reason;
+
+	if (job->waitingManifestDoc) {
+		job->waitingManifestDoc->cancel();
+		job->waitingManifestDoc = nullptr;
+	}
+	const auto activeDocs = job->activePartDocs;
+	job->activePartDocs.clear();
+	for (const auto &[doc, partIdx] : activeDocs) {
+		doc->cancel();
+		if (partIdx >= 0
+			&& partIdx < int(job->partStarted.size())
+			&& (partIdx >= job->downloadedPartPaths.size()
+				|| job->downloadedPartPaths[partIdx].isEmpty())) {
+			job->partStarted[partIdx] = false;
+		}
+	}
+	saveDownloadCheckpoint(job);
+
+	const auto totalParts = std::max(job->manifest.partCount, int(job->manifest.parts.size()));
+	if (job->session) {
+		setItemStatus(
+			job->session,
+			job->manifestId,
+			u"Paused %1/%2 parts (%3) • Click to resume"_q
+				.arg(job->completedParts)
+				.arg(std::max(1, totalParts))
+				.arg(reason),
+			false);
+	}
+	if (notifyUser && !wasPaused) {
+		showToast(u"NightGram: Download paused \"%1\" (%2/%3 parts • %4)"_q
+			.arg(job->manifest.name)
+			.arg(job->completedParts)
+			.arg(std::max(1, totalParts))
+			.arg(reason));
+	}
+}
+
+bool TransferManager::resumeDownloadJob(const std::shared_ptr<BundleDownloadJob> &job) {
+	if (!job || job->cancelled->load() || job->finishing) {
+		return false;
+	}
+	if (!job->session) {
+		job->session = ResolveActiveSession();
+	}
+	if (!job->session) {
+		showToast(u"NightGram: Sign in first to resume \"%1\"."_q.arg(job->manifest.name));
+		return false;
+	}
+	ensureSessionHooked(job->session);
+
+	QDir().mkpath(job->tempDir);
+	job->paused = false;
+	job->pauseReason.clear();
+	job->activePartDocs.clear();
+
+	const auto count = int(job->manifest.parts.size());
+	if (count == 0) {
+		if (const auto item = job->session->data().message(job->manifestId)) {
+			if (const auto media = item->media()) {
+				if (const auto doc = media->document()) {
+					job->manifestJsonPath = job->tempDir + u"/manifest.json"_q;
+					job->waitingManifestDoc = doc;
+					saveDownloadCheckpoint(job);
+					doc->save(job->manifestId, job->manifestJsonPath);
+					return true;
+				}
+			}
+		}
+		pauseDownloadJob(job, u"Open bundle chat to resume"_q, true);
+		return false;
+	}
+
+	if (job->downloadedPartPaths.size() != count) {
+		job->downloadedPartPaths = QStringList(count);
+	}
+	job->partStarted.assign(count, false);
+	job->completedParts = 0;
+	for (auto i = 0; i < count; ++i) {
+		const auto &p = job->downloadedPartPaths[i];
+		if (!p.isEmpty() && QFileInfo::exists(p) && QFileInfo(p).size() > 0) {
+			job->partStarted[i] = true;
+			++job->completedParts;
+		} else {
+			job->downloadedPartPaths[i].clear();
+		}
+	}
+	saveDownloadCheckpoint(job);
+	showToast(u"NightGram: Resuming download \"%1\" (%2/%3 parts ready)..."_q
+		.arg(job->manifest.name)
+		.arg(job->completedParts)
+		.arg(count));
+	advanceBundleDownload(job);
+	return true;
 }
 
 void TransferManager::advanceBundleDownload(
 		const std::shared_ptr<BundleDownloadJob> &job) {
-	if (!job || !job->session || job->cancelled->load() || job->finishing) {
+	if (!job || !job->session || job->cancelled->load() || job->finishing || job->paused) {
 		return;
 	}
 	const auto totalParts = int(job->manifest.parts.size());
 	if (totalParts == 0) {
-		_downloadJobs.erase(job->manifest.bundleId);
-		CleanupDirLater(job->tempDir);
-		setItemStatus(job->session, job->manifestId, u"Bundle metadata incomplete"_q, false);
+		pauseDownloadJob(job, u"Bundle metadata incomplete"_q, true);
 		return;
 	}
 	if (job->downloadedPartPaths.size() != totalParts) {
 		job->downloadedPartPaths = QStringList(totalParts);
+	}
+	if (int(job->partStarted.size()) != totalParts) {
+		job->partStarted.assign(totalParts, false);
+		for (auto i = 0; i < totalParts; ++i) {
+			if (!job->downloadedPartPaths[i].isEmpty()) {
+				job->partStarted[i] = true;
+			}
+		}
 	}
 	if (job->completedParts >= totalParts) {
 		job->finishing = true;
@@ -774,16 +1611,25 @@ void TransferManager::advanceBundleDownload(
 	const auto maxConcurrent = std::clamp(
 		Settings::Instance().parallelTransferStreams(),
 		1,
-		6);
+		8);
 	const auto peerId = job->manifestId.peer;
 
-	while (int(job->activePartDocs.size()) < maxConcurrent
-		&& job->nextPartToStart < totalParts) {
-		const auto partIdx = job->nextPartToStart;
+	while (int(job->activePartDocs.size()) < maxConcurrent) {
+		auto partIdx = -1;
+		for (auto i = 0; i < totalParts; ++i) {
+			if (!job->partStarted[i]) {
+				partIdx = i;
+				break;
+			}
+		}
+		if (partIdx < 0) {
+			break;
+		}
+
 		const auto &rec = job->manifest.parts[partIdx];
 		const auto partItem = job->session->data().message(peerId, rec.msgId);
 		if (!partItem) {
-			if (const auto peer = job->session->data().peerLoaded(peerId)) {
+			if (const auto peer = ResolvePeer(job->session, peerId)) {
 				setItemStatus(
 					job->session,
 					job->manifestId,
@@ -792,33 +1638,30 @@ void TransferManager::advanceBundleDownload(
 						.arg(totalParts),
 					true);
 				job->session->api().requestMessageData(peer, rec.msgId, [=] {
+					if (job->paused || job->cancelled->load()) {
+						return;
+					}
 					if (!job->session->data().message(peerId, rec.msgId)) {
-						job->cancelled->store(true);
-						_downloadJobs.erase(job->manifest.bundleId);
-						CleanupDirLater(job->tempDir);
-						setItemStatus(
-							job->session,
-							job->manifestId,
-							u"Missing part %1/%2 on server"_q
-								.arg(partIdx + 1)
-								.arg(totalParts),
-							false);
+						pauseDownloadJob(
+							job,
+							u"Could not reach part %1/%2"_q.arg(partIdx + 1).arg(totalParts),
+							true);
 						return;
 					}
 					advanceBundleDownload(job);
 				});
+			} else {
+				pauseDownloadJob(job, u"Target chat not loaded"_q, true);
 			}
 			return;
 		}
-		++job->nextPartToStart;
+		job->partStarted[partIdx] = true;
 
 		const auto media = partItem->media();
 		const auto doc = media ? media->document() : nullptr;
 		if (!doc) {
-			job->cancelled->store(true);
-			_downloadJobs.erase(job->manifest.bundleId);
-			CleanupDirLater(job->tempDir);
-			setItemStatus(job->session, job->manifestId, u"Part missing document media"_q, false);
+			job->partStarted[partIdx] = false;
+			pauseDownloadJob(job, u"Part %1 missing media"_q.arg(partIdx + 1), true);
 			return;
 		}
 
@@ -826,11 +1669,20 @@ void TransferManager::advanceBundleDownload(
 		if (!existingPath.isEmpty() && QFileInfo::exists(existingPath)) {
 			job->downloadedPartPaths[partIdx] = existingPath;
 			++job->completedParts;
+			saveDownloadCheckpoint(job);
 			continue;
 		}
 
 		const auto partOutPath = job->tempDir
 			+ u"/part_%1.bin"_q.arg(partIdx + 1, 3, 10, QChar('0'));
+		if (QFileInfo::exists(partOutPath)
+			&& rec.size > 0
+			&& QFileInfo(partOutPath).size() == rec.size) {
+			job->downloadedPartPaths[partIdx] = partOutPath;
+			++job->completedParts;
+			saveDownloadCheckpoint(job);
+			continue;
+		}
 		job->activePartDocs[doc] = partIdx;
 		job->partTargetPaths[partIdx] = partOutPath;
 		doc->save(partItem->fullId(), partOutPath);
@@ -843,7 +1695,7 @@ void TransferManager::advanceBundleDownload(
 		setItemStatus(
 			job->session,
 			job->manifestId,
-			u"Downloading %1/%2 parts (%3 streams)..."_q
+			u"Downloading %1/%2 parts (%3 streams) • Click to pause"_q
 				.arg(job->completedParts)
 				.arg(totalParts)
 				.arg(int(job->activePartDocs.size())),
@@ -882,14 +1734,11 @@ void TransferManager::finishBundleDownload(
 
 		if (!reassembled.ok) {
 			crl::on_main([=] {
-				_downloadJobs.erase(manifest.bundleId);
-				CleanupDirLater(tempDir);
-				setItemStatus(
-					session,
-					manifestId,
-					u"Failed: %1"_q.arg(reassembled.error),
-					false);
-				showToast(u"NightGram: Reassembly failed (%1)"_q.arg(reassembled.error));
+				job->finishing = false;
+				pauseDownloadJob(
+					job,
+					u"Reassembly failed (%1)"_q.arg(reassembled.error),
+					true);
 			});
 			return;
 		}
@@ -904,6 +1753,7 @@ void TransferManager::finishBundleDownload(
 				manifest.name);
 			crl::on_main([=] {
 				_downloadJobs.erase(manifest.bundleId);
+				removeCheckpointFile(manifest.bundleId);
 				CleanupDirLater(tempDir);
 				if (!extracted.ok) {
 					setItemStatus(
@@ -932,6 +1782,7 @@ void TransferManager::finishBundleDownload(
 
 		crl::on_main([=] {
 			_downloadJobs.erase(manifest.bundleId);
+			removeCheckpointFile(manifest.bundleId);
 			CleanupDirLater(tempDir);
 			setItemStatus(
 				session,
@@ -1069,6 +1920,9 @@ void TransferManager::onDocumentLoadProgress(
 	}
 
 	for (const auto &[bundleId, job] : _downloadJobs) {
+		if (job->paused) {
+			continue;
+		}
 		if (job->waitingManifestDoc == document.get()) {
 			if (document->loading()) {
 				return;
@@ -1084,7 +1938,10 @@ void TransferManager::onDocumentLoadProgress(
 					job->manifestJsonLoaded = true;
 				}
 			}
-			job->downloadedPartPaths = QStringList(int(job->manifest.parts.size()));
+			const auto count = int(job->manifest.parts.size());
+			job->downloadedPartPaths = QStringList(count);
+			job->partStarted.assign(count, false);
+			saveDownloadCheckpoint(job);
 			advanceBundleDownload(job);
 			return;
 		}
@@ -1108,7 +1965,7 @@ void TransferManager::onDocumentLoadProgress(
 			setItemStatus(
 				session,
 				job->manifestId,
-				u"Downloading %1/%2 parts (%3% • %4 streams)..."_q
+				u"Downloading %1/%2 parts (%3% • %4 streams) • Click to pause"_q
 					.arg(job->completedParts)
 					.arg(totalParts)
 					.arg(pct)
@@ -1123,16 +1980,16 @@ void TransferManager::onDocumentLoadProgress(
 			? document->filepath(true)
 			: expectedPath;
 		if (!QFileInfo::exists(finalPath)) {
-			const auto idCopy = job->manifest.bundleId;
-			const auto tempCopy = job->tempDir;
-			job->cancelled->store(true);
-			setItemStatus(session, job->manifestId, u"Part download failed"_q, false);
-			_downloadJobs.erase(idCopy);
-			CleanupDirLater(tempCopy);
+			job->partStarted[partIdx] = false;
+			pauseDownloadJob(
+				job,
+				u"Network interrupted at part %1/%2"_q.arg(partIdx + 1).arg(totalParts),
+				true);
 			return;
 		}
 		job->downloadedPartPaths[partIdx] = finalPath;
 		++job->completedParts;
+		saveDownloadCheckpoint(job);
 		advanceBundleDownload(job);
 		return;
 	}
@@ -1145,6 +2002,7 @@ void TransferManager::deleteEntireBundle(
 	if (!parsed) {
 		return;
 	}
+	discardTransfer(parsed->bundleId);
 	const auto history = manifestItem->history();
 	auto ids = QVector<MTPint>();
 	ids.push_back(MTP_int(manifestItem->id));

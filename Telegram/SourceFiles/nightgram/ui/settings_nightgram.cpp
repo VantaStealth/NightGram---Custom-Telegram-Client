@@ -1,11 +1,15 @@
 #include "nightgram/ui/settings_nightgram.h"
 
+#include "ayu/ui/ayu_logo.h"
 #include "ayu/ui/boxes/edit_mark_box.h"
 #include "ayu/ui/settings/ayu_builder.h"
 #include "ayu/ui/settings/settings_main.h"
+#include "core/file_utilities.h"
 #include "lang/lang_keys.h"
 #include "nightgram/automator/automator_engine.h"
 #include "nightgram/nightgram_settings.h"
+#include "nightgram/transfer/bundle_protocol.h"
+#include "nightgram/transfer/transfer_manager.h"
 #include "settings/settings_builder.h"
 #include "settings/settings_common.h"
 #include "styles/style_boxes.h"
@@ -251,18 +255,19 @@ void BuildTransferSection(SectionBuilder &builder, AyuSectionBuilder &ayu) {
 	});
 	ayu.addToggle({
 		.id = u"nightgram/turboTransferBoost"_q,
-		.title = rpl::single(u"Turbo Upload & Download Boost (512KB + 4-12 DC Streams)"_q),
+		.title = rpl::single(u"Turbo Upload & Download Boost (8-15 DC Streams + Deep Pipeline)"_q),
 		.getter = [&] { return settings.turboTransferBoost(); },
 		.setter = [&](bool v) { settings.setTurboTransferBoost(v); },
 	});
 
-	const auto streamValues = std::vector<int>{ 1, 2, 3, 4, 6 };
+	const auto streamValues = std::vector<int>{ 1, 2, 3, 4, 6, 8 };
 	const auto streamLabels = std::vector<QString>{
 		u"1 stream (Sequential)"_q,
 		u"2 parallel streams"_q,
-		u"3 parallel streams (Recommended)"_q,
-		u"4 parallel streams (Fast)"_q,
-		u"6 parallel streams (Max)"_q,
+		u"3 parallel streams"_q,
+		u"4 parallel streams (Recommended)"_q,
+		u"6 parallel streams (Fast)"_q,
+		u"8 parallel streams (Max)"_q,
 	};
 	builder.addButton({
 		.id = u"nightgram/parallelStreams"_q,
@@ -368,6 +373,34 @@ void BuildTransferSection(SectionBuilder &builder, AyuSectionBuilder &ayu) {
 			}));
 		},
 	});
+
+	const auto transfers = NightGram::Transfer::TransferManager::Instance().trackedTransfers();
+	if (!transfers.empty()) {
+		builder.addSkip();
+		builder.addSubsectionTitle(rpl::single(u"Active & Paused Transfer Checkpoints"_q));
+		for (const auto &t : transfers) {
+			const auto bundleId = t.bundleId;
+			const auto dirLabel = t.isUpload ? u"Upload"_q : u"Download"_q;
+			const auto stateLabel = t.paused ? u"Resume"_q : u"Pause"_q;
+			builder.addButton({
+				.id = u"nightgram/transfer/"_q + bundleId,
+				.title = rpl::single(u"%1: %2 (%3/%4)"_q
+					.arg(dirLabel, t.displayName)
+					.arg(t.completedParts)
+					.arg(std::max(1, t.totalParts))),
+				.icon = { t.paused ? &st::menuIconDownload : &st::menuIconCancel },
+				.label = rpl::single(stateLabel),
+				.onClick = [=] {
+					auto &mgr = NightGram::Transfer::TransferManager::Instance();
+					if (mgr.isBundleTransferPaused(bundleId)) {
+						mgr.resumeTransfer(bundleId);
+					} else {
+						mgr.pauseTransfer(bundleId);
+					}
+				},
+			});
+		}
+	}
 }
 
 void BuildCustomizationSection(SectionBuilder &builder, AyuSectionBuilder &ayu) {
@@ -495,6 +528,29 @@ void BuildCustomizationSection(SectionBuilder &builder, AyuSectionBuilder &ayu) 
 				u"NightGram"_q,
 				[](const QString &val) {
 					NightGram::Settings::Instance().setCustomWindowTitle(val);
+				}));
+		},
+	});
+
+	builder.addButton({
+		.id = u"nightgram/studioCustomIcon"_q,
+		.title = rpl::single(u"Choose Custom App Icon (PNG / ICO / JPG / SVG)..."_q),
+		.icon = { &st::menuIconPalette },
+		.onClick = [=] {
+			FileDialog::GetOpenPath(
+				controller->content().get(),
+				u"Choose Custom NightGram Icon"_q,
+				u"Images & Icons (*.png *.ico *.jpg *.jpeg *.webp *.svg);;All Files (*)"_q,
+				crl::guard(controller, [=](FileDialog::OpenResult &&result) {
+					if (result.paths.isEmpty()) {
+						return;
+					}
+					auto err = QString();
+					if (AyuAssets::setCustomAppIcon(result.paths.front(), &err)) {
+						controller->showToast(u"NightGram: Custom app icon applied ✓"_q);
+					} else {
+						controller->showToast(u"NightGram: Failed setting icon (%1)"_q.arg(err));
+					}
 				}));
 		},
 	});

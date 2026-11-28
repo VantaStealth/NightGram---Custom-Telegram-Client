@@ -23,6 +23,7 @@ public:
 	[[nodiscard]] static QString ScriptsDir();
 	[[nodiscard]] static QString StorageDir();
 	[[nodiscard]] static QString TempTransferDir();
+	[[nodiscard]] static QString CheckpointsDir();
 	[[nodiscard]] static QString DefaultExtractDir();
 
 	[[nodiscard]] bool automatorEnabled() const { return _automatorEnabled.current(); }
@@ -123,7 +124,7 @@ private:
 	rpl::variable<bool> _cleanupTempFiles = true;
 
 	rpl::variable<bool> _turboTransferBoost = true;
-	rpl::variable<int> _parallelTransferStreams = 3;
+	rpl::variable<int> _parallelTransferStreams = 4;
 
 	rpl::variable<bool> _contactSignupDeleteAction = true;
 

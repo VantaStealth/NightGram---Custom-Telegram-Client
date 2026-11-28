@@ -12,6 +12,7 @@
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 class DocumentData;
 class History;
@@ -26,6 +27,23 @@ class SessionController;
 } // namespace Window
 
 namespace NightGram::Transfer {
+
+enum class SplitStorageMode {
+	FastPreSplit,
+	LowDiskStreaming,
+};
+
+struct TransferSummary {
+	QString bundleId;
+	QString displayName;
+	bool isUpload = false;
+	bool paused = false;
+	QString pauseReason;
+	int completedParts = 0;
+	int totalParts = 0;
+	int64 totalSize = 0;
+	SplitStorageMode storageMode = SplitStorageMode::LowDiskStreaming;
+};
 
 class TransferManager {
 public:
@@ -51,6 +69,15 @@ public:
 	[[nodiscard]] std::optional<QString> formatStatusText(
 		not_null<HistoryItem*> item,
 		not_null<DocumentData*> document) const;
+
+	[[nodiscard]] std::vector<TransferSummary> trackedTransfers() const;
+	[[nodiscard]] bool isBundleTransferActive(const QString &bundleId) const;
+	[[nodiscard]] bool isBundleTransferPaused(const QString &bundleId) const;
+	bool pauseTransfer(const QString &bundleId, const QString &reason = QString());
+	bool resumeTransfer(const QString &bundleId);
+	void discardTransfer(const QString &bundleId);
+	int pauseAllTransfers();
+	int resumeAllTransfers();
 
 	void chooseAndSendFolder(
 		not_null<Window::SessionController*> controller,
@@ -109,9 +136,17 @@ private:
 		not_null<Main::Session*> session,
 		FullMsgId newId,
 		MsgId oldId);
+	void onDocumentUploadFailed(
+		not_null<Main::Session*> session,
+		FullMsgId itemId);
 	void onDocumentLoadProgress(
 		not_null<Main::Session*> session,
 		not_null<DocumentData*> document);
+
+	void loadCheckpointsFromDisk();
+	void saveUploadCheckpoint(const std::shared_ptr<SplitUploadJob> &job) const;
+	void saveDownloadCheckpoint(const std::shared_ptr<BundleDownloadJob> &job) const;
+	void removeCheckpointFile(const QString &bundleId) const;
 
 	void startSplitArtifactUpload(
 		not_null<History*> history,
@@ -123,7 +158,15 @@ private:
 		bool deleteSourceAfter);
 
 	void uploadNextPart(const std::shared_ptr<SplitUploadJob> &job);
+	void dispatchPreparedPartFile(
+		const std::shared_ptr<SplitUploadJob> &job,
+		int partIdx);
 	void sendManifestForJob(const std::shared_ptr<SplitUploadJob> &job);
+	void pauseUploadJob(
+		const std::shared_ptr<SplitUploadJob> &job,
+		const QString &reason,
+		bool notifyUser);
+	bool resumeUploadJob(const std::shared_ptr<SplitUploadJob> &job);
 
 	void startBundleDownloadToDir(
 		not_null<HistoryItem*> manifestItem,
@@ -131,6 +174,11 @@ private:
 		const QString &destParentDir);
 	void advanceBundleDownload(const std::shared_ptr<BundleDownloadJob> &job);
 	void finishBundleDownload(const std::shared_ptr<BundleDownloadJob> &job);
+	void pauseDownloadJob(
+		const std::shared_ptr<BundleDownloadJob> &job,
+		const QString &reason,
+		bool notifyUser);
+	bool resumeDownloadJob(const std::shared_ptr<BundleDownloadJob> &job);
 
 	void runFolderExtraction(
 		not_null<Main::Session*> session,

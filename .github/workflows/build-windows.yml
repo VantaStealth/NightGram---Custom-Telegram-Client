@@ -11,112 +11,153 @@ on:
         options:
           - Debug
           - Release
-      api_id:
-        description: "Telegram API ID (optional — falls back to repo secret TDESKTOP_API_ID)"
-        required: false
-        default: ""
-      api_hash:
-        description: "Telegram API Hash (optional — falls back to repo secret TDESKTOP_API_HASH)"
-        required: false
-        default: ""
 
 permissions:
   contents: read
 
 jobs:
   build-win64:
-    runs-on: windows-2022
+    name: NightGram Desktop (Windows x64)
+    runs-on: windows-latest
     timeout-minutes: 350
 
     env:
-      BUILD_ROOT: D:\TBuild
-      REPO_DIR: D:\TBuild\tdesktop
+      PREPARE_PATH: "Telegram/build/prepare/prepare.py"
+      QT_VERSION_PATH: "Telegram/build/qt_version.py"
+
+    defaults:
+      run:
+        shell: cmd
 
     steps:
-      - name: Check available disk space
+      - name: Free up disk space on runner
         shell: pwsh
         run: |
-          Get-PSDrive -PSProvider FileSystem | Select-Object Name, @{N='FreeGB';E={[math]::Round($_.Free/1GB,1)}}
+          $before = (Get-PSDrive C).Free / 1GB
+          Get-Service docker -ErrorAction SilentlyContinue | Stop-Service -ErrorAction SilentlyContinue
+          wsl --shutdown 2> $null
+          Remove-Item "C:\Android\android-sdk", "C:\Program Files\dotnet", "C:\Miniconda", "C:\msys64", "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup", "$env:LOCALAPPDATA\Docker", "C:\ProgramData\DockerDesktop", "C:\Program Files\PostgreSQL", "C:\PostgreSQL", "C:\Program Files\MongoDB", "C:\Program Files\MySQL" -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item "C:\ghcup", "C:\cabal", "C:\Program Files\LLVM", "C:\vcpkg", "C:\tools\kotlinc", "C:\tools\php", "C:\tools\Apache24", "C:\tools\nginx-*", "C:\selenium", "C:\SeleniumWebDrivers", "C:\Program Files\R", "C:\Program Files (x86)\R", "C:\rtools*", "C:\Program Files\Google\Chrome*", "C:\Program Files (x86)\Google\Chrome*", "C:\Program Files\Mozilla Firefox*", "C:\ProgramData\Package Cache" -Recurse -Force -ErrorAction SilentlyContinue
+          Get-ChildItem "C:\ProgramData\Microsoft\VisualStudio\Packages" -Exclude _Instances -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item C:\hostedtoolcache\windows\Go*, C:\hostedtoolcache\windows\Ruby*, C:\hostedtoolcache\windows\PyPy*, C:\hostedtoolcache\windows\Java_*, C:\hostedtoolcache\windows\NuGet* -Recurse -Force -ErrorAction SilentlyContinue
+          Write-Host ('Disk C: {0:N1} GB -> {1:N1} GB free' -f $before, ((Get-PSDrive C).Free / 1GB))
+          exit 0
+
+      - name: Prepare build directories
+        run: |
+          mkdir %userprofile%\TBuild\Libraries
+          mklink /d %GITHUB_WORKSPACE%\TBuild %userprofile%\TBuild
+          echo TBUILD=%GITHUB_WORKSPACE%\TBuild>>%GITHUB_ENV%
+          echo LibrariesPath=%GITHUB_WORKSPACE%\TBuild\Libraries\win64>>%GITHUB_ENV%
+          echo REPO_DIR=%GITHUB_WORKSPACE%\TBuild\tdesktop>>%GITHUB_ENV%
 
       - name: Checkout NightGram (with submodules)
         uses: actions/checkout@v4
         with:
-          path: tdesktop
           submodules: recursive
-
-      - name: Move checkout into expected BuildPath layout
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path "$env:BUILD_ROOT" | Out-Null
-          New-Item -ItemType Directory -Force -Path "$env:BUILD_ROOT\Libraries" | Out-Null
-          New-Item -ItemType Directory -Force -Path "$env:BUILD_ROOT\ThirdParty" | Out-Null
-          Move-Item -Path "$env:GITHUB_WORKSPACE\tdesktop" -Destination "$env:REPO_DIR"
+          path: ${{ env.TBUILD }}\tdesktop
 
       - name: Setup Python 3.10
         uses: actions/setup-python@v5
         with:
           python-version: "3.10"
 
-      - name: Restore cached prebuilt Libraries & ThirdParty
-        id: cache-deps
-        uses: actions/cache@v4
-        with:
-          path: |
-            D:\TBuild\Libraries
-            D:\TBuild\ThirdParty
-          key: nightgram-win64-deps-${{ inputs.config }}-${{ hashFiles('tdesktop/Telegram/build/prepare/prepare.py', 'tdesktop/Telegram/build/qt_version.py') }}
-          restore-keys: |
-            nightgram-win64-deps-${{ inputs.config }}-
-            nightgram-win64-deps-
+      - name: Compute dependency cache key & configure environment
+        shell: bash
+        run: |
+          DOCPATH="$TBUILD/tdesktop/docs/building-win.md"
+          SDK="$(grep "SDK version" "$DOCPATH" | sed -r 's/.*\*\*(.*)\*\* SDK version.*/\1/')"
+          echo "SDK=$SDK" >> "$GITHUB_ENV"
 
-      - name: Setup MSVC x64 Developer Environment
-        uses: ilammy/msvc-dev-cmd@v1
+          if [ "${{ inputs.config }}" = "Debug" ]; then
+            sed -i '/CMAKE_${lang}_FLAGS_DEBUG_INIT/s/${_Zi}//' "$PROGRAMFILES"/CMake/share/cmake*/Modules/Platform/Windows-MSVC.cmake
+          fi
+
+          sha256sum "$TBUILD/tdesktop/$PREPARE_PATH" "$TBUILD/tdesktop/$QT_VERSION_PATH" | awk '{ print $1 }' > CACHE_KEY.txt
+          echo "$SDK" >> CACHE_KEY.txt
+          echo "${{ inputs.config }}" >> CACHE_KEY.txt
+          echo "CACHE_KEY=$(sha256sum CACHE_KEY.txt | awk '{ print $1 }')" >> "$GITHUB_ENV"
+
+          git config --global user.email "builder@nightgram.local"
+          git config --global user.name "NightGram Builder"
+
+      - name: Initialize MSVC x64 Native Tools Command Prompt
+        uses: Eden-CI/msvc-dev-cmd@master
         with:
           arch: x64
+          sdk: ${{ env.SDK }}
+          toolset: 14.44
+
+      - name: Configure NuGet sources
+        run: |
+          nuget sources Disable -Name "Microsoft Visual Studio Offline Packages"
+          nuget sources Add -Source https://api.nuget.org/v3/index.json & exit 0
+
+      - name: Restore ThirdParty cache
+        id: cache-third-party
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.TBUILD }}\ThirdParty
+          key: nightgram-win64-third-party-${{ env.CACHE_KEY }}
+          restore-keys: |
+            nightgram-win64-third-party-
+
+      - name: Restore Libraries cache
+        id: cache-libs
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.LibrariesPath }}
+          key: nightgram-win64-libs-${{ inputs.config }}-${{ env.CACHE_KEY }}
+          restore-keys: |
+            nightgram-win64-libs-${{ inputs.config }}-
+            nightgram-win64-libs-
 
       - name: Prepare Dependencies (cached after first build)
-        shell: cmd
-        working-directory: D:\TBuild
         run: |
+          set CARGO_INCREMENTAL=0
           if "${{ inputs.config }}"=="Debug" (
-            tdesktop\Telegram\build\prepare\win.bat skip-release
+            %TBUILD%\tdesktop\Telegram\build\prepare\win.bat skip-release silent
           ) else (
-            tdesktop\Telegram\build\prepare\win.bat
+            %TBUILD%\tdesktop\Telegram\build\prepare\win.bat silent
           )
 
-      - name: Configure NightGram with CMake
-        shell: cmd
-        working-directory: D:\TBuild\tdesktop\Telegram
-        env:
-          API_ID: ${{ inputs.api_id || secrets.TDESKTOP_API_ID || '2040' }}
-          API_HASH: ${{ inputs.api_hash || secrets.TDESKTOP_API_HASH || 'b18441a1ff607e10a989891a5462e627' }}
+      - name: Prune intermediate dependency build artifacts
+        shell: bash
         run: |
-          configure.bat x64 -D TDESKTOP_API_ID=%API_ID% -D TDESKTOP_API_HASH=%API_HASH%
+          find "$LibrariesPath" '(' '(' ! '(' -name '*.lib' -o -name '*.a' -o -name '*.exe' -o -name '*.h' -o -name '*.hpp' -o -name '*.inc' -o -name '*.cmake' -o -name '*.pc' -o -path '*/include/*' -o -path '*/objects-*' -o -path '*/cache_keys/*' -o -path '*/patches/*' -o -path '*/nv-codec-headers/*' -o -path '*/src/wallet_engine/*' ')' -type f ')' -o -empty ')' -delete
 
-      - name: Build NightGram (${{ inputs.config }})
-        shell: cmd
-        working-directory: D:\TBuild\tdesktop
+      - name: Configure & Build NightGram (${{ inputs.config }})
+        env:
+          API_ID: ${{ secrets.TDESKTOP_API_ID || '2040' }}
+          API_HASH: ${{ secrets.TDESKTOP_API_HASH || 'b18441a1ff607e10a989891a5462e627' }}
         run: |
-          cmake --build out --config ${{ inputs.config }} --target Telegram --parallel
+          cd %TBUILD%\tdesktop\Telegram
+          if "${{ inputs.config }}"=="Debug" (
+            call configure.bat -G "Ninja Multi-Config" -D TDESKTOP_API_ID=%API_ID% -D TDESKTOP_API_HASH=%API_HASH% -D CMAKE_CONFIGURATION_TYPES=Debug -D CMAKE_COMPILE_WARNING_AS_ERROR=OFF -D CMAKE_MSVC_DEBUG_INFORMATION_FORMAT= -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON
+          ) else (
+            call configure.bat -G "Ninja Multi-Config" -D TDESKTOP_API_ID=%API_ID% -D TDESKTOP_API_HASH=%API_HASH% -D CMAKE_CONFIGURATION_TYPES=Release -D CMAKE_COMPILE_WARNING_AS_ERROR=OFF -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON
+          )
+          if %errorlevel% neq 0 exit /b %errorlevel%
+          cmake --build ..\out --config ${{ inputs.config }} --target Telegram --parallel
 
       - name: Package Portable NightGram Archive
         shell: pwsh
         run: |
           $outDir = "$env:REPO_DIR\out\${{ inputs.config }}"
-          $stage = "$env:BUILD_ROOT\NightGram-win64-${{ inputs.config }}"
+          $stage = "$env:TBUILD\NightGram-win64-${{ inputs.config }}"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          $exe = Get-ChildItem -Path $outDir -Filter "*.exe" | Where-Object { $_.Name -match 'AyuGram|Telegram|NightGram' } | Select-Object -First 1
+          $exe = Get-ChildItem -Path $outDir -Filter "*.exe" | Where-Object { $_.Name -match 'NightGram|AyuGram|Telegram' } | Select-Object -First 1
           if (-not $exe) { throw "Built executable not found in $outDir" }
           Copy-Item $exe.FullName (Join-Path $stage "NightGram.exe") -Force
           if (Test-Path "$outDir\modules") {
             Copy-Item "$outDir\modules" (Join-Path $stage "modules") -Recurse -Force
           }
           Get-ChildItem -Path $outDir -Filter "*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination $stage -Force
-          Compress-Archive -Path "$stage\*" -DestinationPath "$env:BUILD_ROOT\NightGram-win64-${{ inputs.config }}.zip" -Force
+          Compress-Archive -Path "$stage\*" -DestinationPath "$env:TBUILD\NightGram-win64-${{ inputs.config }}.zip" -Force
 
       - name: Upload NightGram Artifact
         uses: actions/upload-artifact@v4
         with:
           name: NightGram-win64-${{ inputs.config }}
-          path: D:\TBuild\NightGram-win64-${{ inputs.config }}.zip
+          path: ${{ env.TBUILD }}\NightGram-win64-${{ inputs.config }}.zip
           retention-days: 14

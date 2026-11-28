@@ -1218,7 +1218,7 @@ Engine &Engine::Instance() {
 }
 
 Engine::~Engine() {
-	destroyRuntime();
+	shutdown();
 }
 
 QString Engine::AiPromptText() {
@@ -1226,12 +1226,127 @@ QString Engine::AiPromptText() {
 }
 
 void Engine::init() {
+	_suppressWatcher = true;
 	ensureStarterFiles();
+	_suppressWatcher = false;
 	reloadAllScripts();
+	_lastScriptsFingerprint = computeScriptsFingerprint();
+	setupFileWatcher();
 }
 
 void Engine::shutdown() {
+	if (_watchDebounceTimer) {
+		_watchDebounceTimer->stop();
+		_watchDebounceTimer.reset();
+	}
+	_watcher.reset();
 	destroyRuntime();
+}
+
+QString Engine::computeScriptsFingerprint() const {
+	const auto dir = QDir(Settings::ScriptsDir());
+	const auto entries = dir.entryInfoList(
+		{ u"*.js"_q },
+		QDir::Files | QDir::Readable,
+		QDir::Name);
+	auto parts = QStringList();
+	parts.reserve(entries.size());
+	for (const auto &fi : entries) {
+		parts.push_back(u"%1|%2|%3"_q
+			.arg(fi.fileName())
+			.arg(fi.size())
+			.arg(fi.lastModified().toMSecsSinceEpoch()));
+	}
+	return parts.join('\n');
+}
+
+void Engine::setupFileWatcher() {
+	if (_watcher) {
+		return;
+	}
+	_watcher = std::make_unique<QFileSystemWatcher>();
+	_watchDebounceTimer = std::make_unique<QTimer>();
+	_watchDebounceTimer->setSingleShot(true);
+	_watchDebounceTimer->setInterval(350);
+
+	QObject::connect(
+		_watchDebounceTimer.get(),
+		&QTimer::timeout,
+		[this] {
+			refreshWatchedPaths();
+			const auto fp = computeScriptsFingerprint();
+			if (fp == _lastScriptsFingerprint) {
+				return;
+			}
+			_lastScriptsFingerprint = fp;
+			reloadAllScripts();
+			auto loaded = 0;
+			auto errors = 0;
+			for (const auto &s : _scripts) {
+				if (s.loaded) {
+					++loaded;
+				} else if (!s.error.isEmpty()) {
+					++errors;
+				}
+			}
+			showFeedbackToast(
+				u"NightGram: Auto-reloaded %1 script(s)%2"_q
+					.arg(loaded)
+					.arg(errors ? u" (%1 error(s))"_q.arg(errors) : QString()));
+		});
+
+	QObject::connect(
+		_watcher.get(),
+		&QFileSystemWatcher::directoryChanged,
+		[this](const QString &) {
+			scheduleWatchedReload();
+		});
+	QObject::connect(
+		_watcher.get(),
+		&QFileSystemWatcher::fileChanged,
+		[this](const QString &) {
+			scheduleWatchedReload();
+		});
+
+	refreshWatchedPaths();
+}
+
+void Engine::refreshWatchedPaths() {
+	if (!_watcher) {
+		return;
+	}
+	const auto scriptsDir = Settings::ScriptsDir();
+	if (!_watcher->directories().contains(scriptsDir)) {
+		_watcher->addPath(scriptsDir);
+	}
+	const auto dir = QDir(scriptsDir);
+	const auto entries = dir.entryInfoList(
+		{ u"*.js"_q },
+		QDir::Files | QDir::Readable,
+		QDir::Name);
+	auto desired = QStringList();
+	desired.reserve(entries.size());
+	for (const auto &fi : entries) {
+		desired.push_back(fi.absoluteFilePath());
+	}
+	const auto existing = _watcher->files();
+	for (const auto &path : existing) {
+		if (!desired.contains(path)) {
+			_watcher->removePath(path);
+		}
+	}
+	for (const auto &path : desired) {
+		if (!existing.contains(path)) {
+			_watcher->addPath(path);
+		}
+	}
+}
+
+void Engine::scheduleWatchedReload() {
+	if (_suppressWatcher || !_watchDebounceTimer) {
+		return;
+	}
+	_watchDebounceTimer->start();
 }
 
 void Engine::ensureStarterFiles() {
@@ -1507,9 +1622,11 @@ bool Engine::installScriptFromText(
 	if (!safe.endsWith(u".js"_q, Qt::CaseInsensitive)) {
 		safe += u".js"_q;
 	}
+	_suppressWatcher = true;
 	const auto fullPath = Settings::ScriptsDir() + '/' + safe;
 	auto file = QFile(fullPath);
 	if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+		_suppressWatcher = false;
 		if (outError) {
 			*outError = u"Cannot write script file."_q;
 		}
@@ -1519,6 +1636,9 @@ bool Engine::installScriptFromText(
 	file.close();
 	Settings::Instance().setScriptEnabled(safe, true);
 	reloadAllScripts();
+	_lastScriptsFingerprint = computeScriptsFingerprint();
+	refreshWatchedPaths();
+	_suppressWatcher = false;
 	for (const auto &s : _scripts) {
 		if (s.fileName == safe && !s.error.isEmpty()) {
 			if (outError) {
@@ -1657,11 +1777,54 @@ bool Engine::executeBuiltInCommand(
 	if (cmd == u"help"_q) {
 		const auto pfx = Settings::Instance().commandPrefix();
 		const auto custom = registeredCommandNames();
-		auto text = u"NightGram Commands (%1): help, reload, scripts, pin, unpin, archive, unarchive, mute, unmute, gif, sendfolder, react, del, eval"_q.arg(pfx);
+		auto text = u"NightGram Commands (%1): help, reload, scripts, transfers, pause, resume, pin, unpin, archive, unarchive, mute, unmute, gif, sendfolder, react, del, eval"_q.arg(pfx);
 		if (!custom.isEmpty()) {
 			text += u"\nScript commands: "_q + custom.join(u", "_q);
 		}
 		showFeedbackToast(text);
+		return true;
+	}
+	if (cmd == u"transfers"_q) {
+		const auto list = Transfer::TransferManager::Instance().trackedTransfers();
+		if (list.empty()) {
+			showFeedbackToast(u"NightGram: No active or paused split transfers."_q);
+		} else {
+			auto lines = QStringList();
+			for (const auto &t : list) {
+				lines.push_back(u"%1 %2 (%3/%4%5)"_q
+					.arg(t.isUpload ? u"UP"_q : u"DL"_q, t.displayName)
+					.arg(t.completedParts)
+					.arg(std::max(1, t.totalParts))
+					.arg(t.paused ? u" PAUSED"_q : QString()));
+			}
+			showFeedbackToast(lines.join(u" • "_q));
+		}
+		return true;
+	}
+	if (cmd == u"pause"_q) {
+		auto &mgr = Transfer::TransferManager::Instance();
+		if (!args.isEmpty()) {
+			const auto ok = mgr.pauseTransfer(args[0]);
+			showFeedbackToast(ok
+				? u"NightGram: Paused transfer %1."_q.arg(args[0])
+				: u"NightGram: Transfer %1 not found."_q.arg(args[0]));
+		} else {
+			const auto n = mgr.pauseAllTransfers();
+			showFeedbackToast(u"NightGram: Paused %1 active transfer(s)."_q.arg(n));
+		}
+		return true;
+	}
+	if (cmd == u"resume"_q) {
+		auto &mgr = Transfer::TransferManager::Instance();
+		if (!args.isEmpty()) {
+			const auto ok = mgr.resumeTransfer(args[0]);
+			if (!ok) {
+				showFeedbackToast(u"NightGram: Transfer %1 not found."_q.arg(args[0]));
+			}
+		} else {
+			const auto n = mgr.resumeAllTransfers();
+			showFeedbackToast(u"NightGram: Resumed %1 paused transfer(s)."_q.arg(n));
+		}
 		return true;
 	}
 	if (cmd == u"reload"_q) {

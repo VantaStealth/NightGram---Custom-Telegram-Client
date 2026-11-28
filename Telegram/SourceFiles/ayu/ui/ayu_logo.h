@@ -22,9 +22,13 @@ ICON(WIN95, "win95");
 ICON(CHIBI, "chibi");
 ICON(CHIBI2, "chibi2");
 ICON(EXTERA2, "extera2");
+ICON(CUSTOM, "custom");
 
 void loadAppIco();
 QString appIcoPath();
+QString customAppPngPath();
+bool setCustomAppIcon(const QString &sourcePath, QString *outError = nullptr);
+void applyCurrentAppIcon();
 
 QImage loadPreview(const QString& name);
 

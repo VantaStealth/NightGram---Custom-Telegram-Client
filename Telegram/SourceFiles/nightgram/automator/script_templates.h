@@ -3,7 +3,7 @@
 namespace NightGram::Automator {
 
 inline constexpr auto kNightGramDts = R"DTS(// NightGram Desktop Automator & Extension API Definitions (ES2023 / QuickJS-ng)
-// Drop any .js script/extension into tdata/nightgram/scripts/ and type .reload (or use NightGram Studio).
+// Drop or edit any .js script/extension in tdata/nightgram/scripts/ — NightGram auto hot-reloads it live!
 
 interface NightGramScriptMeta {
   name: string;
@@ -167,8 +167,9 @@ declare const ng: NightGramAPI;
 
 inline constexpr auto kAiScriptingPrompt = R"PROMPT(# NightGram Extensions & Automator — AI Scripting Guide
 
-You are writing a JavaScript (ES2023) extension/automation script for **NightGram Desktop** (custom AyuGram/Telegram client).
+You are writing a JavaScript (ES2023) extension/automation script for **NightGram Desktop** (custom Telegram client).
 NightGram embeds QuickJS-ng inside the app itself — works like browser extensions for Telegram! NO Node.js `require`, NO external APIs, NO OS automation.
+Scripts placed or edited in `tdata/nightgram/scripts/*.js` are automatically detected and hot-reloaded live by NightGram's file watcher (no rebuild or manual reload needed).
 All automation, UI theming, context menu actions, and message hooks run through the global `ng` object.
 
 ## Rules for Generated Scripts

@@ -5,6 +5,7 @@
 #include "rpl/event_stream.h"
 #include "rpl/producer.h"
 
+#include <QtCore/QFileSystemWatcher>
 #include <QtCore/QString>
 #include <QtCore/QTimer>
 #include <memory>
@@ -109,6 +110,10 @@ private:
 	void registerApiBindings();
 	void registerHelperBootstrap();
 	void clearAllTimers();
+	void setupFileWatcher();
+	void refreshWatchedPaths();
+	void scheduleWatchedReload();
+	[[nodiscard]] QString computeScriptsFingerprint() const;
 
 	[[nodiscard]] bool executeBuiltInCommand(
 		not_null<History*> history,
@@ -158,6 +163,10 @@ private:
 
 	bool _inMessageDispatch = false;
 	bool _inFilterDispatch = false;
+	bool _suppressWatcher = false;
+	QString _lastScriptsFingerprint;
+	std::unique_ptr<QFileSystemWatcher> _watcher;
+	std::unique_ptr<QTimer> _watchDebounceTimer;
 	rpl::event_stream<> _scriptsChanged;
 
 	friend struct JsBridge;
