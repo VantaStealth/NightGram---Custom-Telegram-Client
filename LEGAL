@@ -1,9 +1,11 @@
-This file is part of Telegram Desktop,
-the official desktop application for the Telegram messaging service.
+NightGram Desktop is a modified version of AyuGram Desktop, which is itself
+based on Telegram Desktop (https://github.com/telegramdesktop/tdesktop).
 
 Copyright (c) 2014-2026 The Telegram Desktop Authors.
+Copyright (c) AyuGram Desktop authors (Radolyn Labs).
+Copyright (c) 2026 NightGram contributors (modifications).
 
-Telegram Desktop is free software: you can redistribute it and/or modify
+NightGram Desktop is free software: you can redistribute it and/or modify
 it under the terms of the GNU General Public License as published by
 the Free Software Foundation, either version 3 of the License, or
 (at your option) any later version.
@@ -16,6 +18,7 @@ GNU General Public License for more details.
 In addition, as a special exception, the copyright holders give permission
 to link the code of portions of this program with the OpenSSL library.
 
-More information about the Telegram project: https://telegram.org
+NightGram is an unofficial client and is not affiliated with Telegram.
 
-Full license: https://github.com/telegramdesktop/tdesktop/blob/master/LICENSE
+Full license: see the LICENSE file in this repository.
+Bundled QuickJS-ng is MIT licensed (Telegram/SourceFiles/nightgram/libs/quickjs/LICENSE).

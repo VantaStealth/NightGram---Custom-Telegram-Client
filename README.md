@@ -1,156 +1,37 @@
-# AyuGram
+# NightGram
 
-![AyuGram Logo](.github/AyuGram.png) ![AyuChan](.github/AyuChan.png)
+A customized Telegram Desktop client for Windows, built on top of [AyuGram Desktop](https://github.com/AyuGram/AyuGramDesktop) (itself a fork of [Telegram Desktop](https://github.com/telegramdesktop/tdesktop)). It talks to the normal Telegram servers using the standard MTProto protocol.
 
-[ English  |   [Русский](README-RU.md) ]
+## What NightGram adds
 
-## Features
+- **Extensions & Automator** - embedded JavaScript engine (QuickJS-ng). Drop `.js` files into `tdata/nightgram/scripts/` and they hot-reload automatically. Custom commands, menu actions, message hooks, live theming. No rebuild needed. See `docs/NIGHTGRAM.md`.
+- **Send folders** - folders are zipped automatically on send, and NightGram users can download them straight back as a folder.
+- **Large files** - oversized files/folders are split into parts, shown as one unified message in NightGram, and reassembled with SHA-256 verification on download.
+- **Pause / resume** - checkpoints are saved after every part; transfers pause on network loss and resume after restart. Temp-space strategy adapts to free disk space.
+- **Faster transfers** - more parallel MTProto connections and deeper request pipelines.
+- **Contact cleanup** - one-click "Delete Chat & Contact" when a contact joins Telegram.
+- **Inactive chats** - old chats collapse into a "More" drawer and come back when they become active.
+- **Local Premium & no ads**, custom app icon, custom window title.
 
-- Full ghost mode (flexible)
-- Messages history
-- Anti-recall
-- Font customization
-- Streamer mode
-- Local Telegram Premium
-- Translator
-- Media preview & quick reaction on force click (macOS)
-- Enhanced appearance
+Everything inherited from AyuGram (ghost mode, message history, filters, etc.) remains available.
 
-And many more. Check out our [Documentation](https://docs.ayugram.one/desktop/).
+### Real-World Speeds (Uzbekistan → Amsterdam DC2/DC4)
 
-<h3>
-  <details>
-    <summary>Preview</summary>
-    <table>
-      <tr>
-        <td><img src='.github/demos/demo1.png' width='268' alt='Preferences'></td>
-        <td><img src='.github/demos/demo2.png' width='268' alt='AyuGram Options'></td>
-        <td><img src='.github/demos/demo3.png' width='268' alt='Message Filters'></td>
-      </tr>
-      <tr>
-        <td><img src='.github/demos/demo4.png' width='268' alt='Appearance'></td>
-        <td><img src='.github/demos/demo5.png' width='268' alt='Chats'></td>
-      </tr>
-    </table>
-  </details>
-</h3>
+| Setup | Phone Hotspot (4G/LTE) | Home Fiber (100+ Mbps) | Notes |
+| :--- | :--- | :--- | :--- |
+| **Normal Telegram (No Premium)** | ~1–3 MB/s | ~2–5 MB/s | Hit by Telegram's server-side `FLOOD_PREMIUM_WAIT` account cap |
+| **Normal Telegram (With Premium)** | ~4–10 MB/s | ~12–35+ MB/s | No server throttle; limited by single-stream ramp-up on ~100ms ping |
+| **NightGram (No Premium)** | ~2–5 MB/s | ~4–10 MB/s | **~1.5x–2.5x** faster/smoother; eliminates client-side slow-start, but **cannot bypass** Telegram's server-side account cap (so not 9x) |
+| **NightGram (With Premium)** | ~5–12 MB/s (maxed) | ~20–50+ MB/s (maxed) | **~2x–4x** faster on high-ping routes; 8–15 DC streams + 24–90 MB pipeline saturates your ISP's Amsterdam route |
 
-## Downloads
+## Building
 
-### Windows
+NightGram is built for Windows x64 using GitHub Actions (`.github/workflows/build-windows.yml`, "Run workflow"). For local builds follow [docs/building-win.md](docs/building-win.md).
 
-#### Official
+By default the build uses the public Telegram Desktop API credentials. For regular use, get your own `api_id` / `api_hash` at https://my.telegram.org and add them as repository secrets `TDESKTOP_API_ID` and `TDESKTOP_API_HASH`.
 
-You can download prebuilt Windows binary from [Releases tab](https://github.com/AyuGram/AyuGramDesktop/releases) or from
-the [Telegram channel](https://t.me/AyuGramReleases).
+## License & credits
 
-#### Winget
+NightGram is free software under the **GNU GPL v3** (see [LICENSE](LICENSE) and [LEGAL](LEGAL)), as required by its upstream projects. Original copyright belongs to The Telegram Desktop Authors and the AyuGram authors; NightGram modifications are released under the same license. The source of any distributed build must remain available.
 
-```bash
-winget install RadolynLabs.AyuGramDesktop
-```
-
-#### Scoop
-
-```bash
-scoop bucket add extras
-scoop install ayugram
-```
-
-#### Self-built
-
-Follow [official guide](https://github.com/AyuGram/AyuGramDesktop/blob/dev/docs/building-win-x64.md) if you want to
-build by yourself.
-
-### macOS
-
-#### Official
-
-You can download prebuilt macOS package from [Releases tab](https://github.com/AyuGram/AyuGramDesktop/releases).
-
-#### Homebrew
-
-```bash
-brew install --cask ayugram
-```
-
-### Arch Linux
-
-#### From source (recommended)
-
-Install `ayugram-desktop` from [AUR](https://aur.archlinux.org/packages/ayugram-desktop).
-
-#### Prebuilt binaries
-
-Install `ayugram-desktop-bin` from [AUR](https://aur.archlinux.org/packages/ayugram-desktop-bin).
-
-Note: these binaries aren't officially maintained by us.
-
-### NixOS
-
-#### Flake (recommended)
-
-Install `ayugram-desktop` from [ndfined-crp/ayugram-desktop](https://github.com/ndfined-crp/ayugram-desktop)
-
-#### Nixpkgs
-
-Install `ayugram-desktop` from [nixpkgs](https://search.nixos.org/packages?channel=unstable&show=ayugram-desktop)
-
-### ALT Linux
-
-[Sisyphus](https://packages.altlinux.org/en/sisyphus/srpms/ayugram-desktop/)
-
-### Gentoo Linux
-
-See [this repository](https://codeberg.org/OverLessArtem/ayugram-ebuild-gentoo) for installation manual.
-
-### Void Linux
-See [this repository](https://codeberg.org/OverLessArtem/ayugram-template-void) for installation manual.
-
-### EPM
-
-`epm play ayugram`
-
-### Fedora
-
-From [RPM Fusion](https://admin.rpmfusion.org/pkgdb/package/free/ayugram-desktop/) repository.
-
-```bash
-dnf install ayugram-desktop
-```
-
-### Any other Linux distro
-
-Flatpak: https://github.com/0FL01/AyuGramDesktop-flatpak
-
-Or follow the [official guide](https://github.com/AyuGram/AyuGramDesktop/blob/dev/docs/building-linux.md).
-
-## Donation
-
-Enjoy using **AyuGram**? Consider sending us a tip!
-
-[Here's available methods.](https://docs.ayugram.one/donate/)
-
-## Credits
-
-### Telegram clients
-
-- [Telegram Desktop](https://github.com/telegramdesktop/tdesktop)
-- [Kotatogram](https://github.com/kotatogram/kotatogram-desktop)
-- [64Gram](https://github.com/TDesktop-x64/tdesktop)
-- [Forkgram](https://github.com/forkgram/tdesktop)
-
-### Libraries used
-
-- [JSON for Modern C++](https://github.com/nlohmann/json)
-- [SQLite](https://github.com/sqlite/sqlite)
-- [sqlite_orm](https://github.com/fnc12/sqlite_orm)
-- [androidx sources](https://github.com/androidx/androidx)
-
-### Icons
-
-- [Solar Icon Set](https://www.figma.com/community/file/1166831539721848736)
-
-### Bots
-
-- [TelegramDB](https://t.me/tgdatabase) for username lookup by ID (until closing free inline mode at 2 April 2026)
+NightGram is an unofficial client and is not affiliated with Telegram.
