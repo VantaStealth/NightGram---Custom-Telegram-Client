@@ -2,6 +2,15 @@ name: Build NightGram Desktop (Windows x64 Release)
 
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "Run isolated breakpad/ATL verification (~2 min) or full Release build"
+        required: true
+        default: "verify-breakpad-only"
+        type: choice
+        options:
+          - verify-breakpad-only
+          - full-release
 
 permissions:
   contents: read
@@ -10,13 +19,137 @@ env:
   BUILD_CONFIG: "Release"
   PREPARE_PATH: "Telegram/build/prepare/prepare.py"
   QT_VERSION_PATH: "Telegram/build/qt_version.py"
-  CACHE_VERSION: "v2"
+  CACHE_VERSION: "v3"
   CCACHE_VERSION: "4.14.3"
 
 jobs:
+  verify-breakpad:
+    name: Verify ATL & Breakpad dump_syms (Isolated, ~2 min)
+    if: inputs.mode == 'verify-breakpad-only'
+    runs-on: windows-2025
+    timeout-minutes: 20
+
+    defaults:
+      run:
+        shell: cmd
+
+    steps:
+      - name: Prepare short root C:\T
+        run: |
+          if not exist C:\T\Libraries mkdir C:\T\Libraries\win64
+          if not exist C:\T\ThirdParty mkdir C:\T\ThirdParty
+          mklink /d %GITHUB_WORKSPACE%\TBuild C:\T
+          echo TBUILD=C:\T>>%GITHUB_ENV%
+          echo LibrariesPath=C:\T\Libraries\win64>>%GITHUB_ENV%
+          echo REPO_DIR=C:\T\tdesktop>>%GITHUB_ENV%
+
+      - name: Shallow checkout (no submodules)
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+          fetch-depth: 1
+          path: TBuild\tdesktop
+
+      - name: Parse SDK version
+        shell: bash
+        run: |
+          DOCPATH="C:/T/tdesktop/docs/building-win.md"
+          SDK="$(grep "SDK version" "$DOCPATH" | sed -r 's/.*\*\*(.*)\*\* SDK version.*/\1/')"
+          if [ -z "$SDK" ]; then
+            echo "ERROR: Could not parse Windows SDK version from $DOCPATH"
+            exit 1
+          fi
+          echo "SDK=$SDK" >> "$GITHUB_ENV"
+          echo "SDK=$SDK"
+
+      - name: Setup Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Initialize MSVC x64 Native Tools (14.44 on VS 2022)
+        uses: Eden-CI/msvc-dev-cmd@master
+        with:
+          arch: x64
+          sdk: ${{ env.SDK }}
+          toolset: 14.44
+
+      - name: Preflight verify ATL & DIA SDK headers (2-second check)
+        shell: pwsh
+        run: |
+          Write-Host "VSINSTALLDIR      : $env:VSINSTALLDIR"
+          Write-Host "VCToolsInstallDir : $env:VCToolsInstallDir"
+          Write-Host "VCToolsVersion    : $env:VCToolsVersion"
+          Write-Host "WindowsSDKVersion : $env:WindowsSDKVersion"
+          Write-Host "INCLUDE           : $env:INCLUDE"
+
+          Write-Host "`nAll atlbase.h files under VSINSTALLDIR:"
+          Get-ChildItem -Path (Join-Path $env:VSINSTALLDIR "VC\Tools\MSVC") -Filter "atlbase.h" -Recurse -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  $($_.FullName)" }
+
+          $required = @(
+            (Join-Path $env:VCToolsInstallDir "atlmfc\include\atlbase.h"),
+            (Join-Path $env:VCToolsInstallDir "atlmfc\include\atlcomcli.h"),
+            (Join-Path $env:VCToolsInstallDir "atlmfc\lib\x64\atls.lib"),
+            (Join-Path $env:VSINSTALLDIR "DIA SDK\include\dia2.h")
+          )
+          $missing = $required | Where-Object { -not (Test-Path $_) }
+          if ($missing) {
+            throw "Missing required ATL/DIA files for active MSVC toolset:`n$($missing -join "`n")"
+          }
+          Write-Host "`nPASS: All required ATL and DIA SDK files exist under active toolset $env:VCToolsVersion."
+
+      - name: Build breakpad + dump_syms.vcxproj in isolation
+        run: |
+          set PYTHONUTF8=1
+          cd /d C:\T\ThirdParty
+          python -m venv python
+          if %errorlevel% neq 0 exit /b %errorlevel%
+          call C:\T\ThirdParty\python\Scripts\activate.bat
+          pip install pywin32 six
+          if %errorlevel% neq 0 exit /b %errorlevel%
+
+          git clone https://github.com/desktop-app/gyp.git C:\T\ThirdParty\gyp
+          if %errorlevel% neq 0 exit /b %errorlevel%
+          git -C C:\T\ThirdParty\gyp checkout 5e2425c47b
+          if %errorlevel% neq 0 exit /b %errorlevel%
+
+          git clone https://github.com/desktop-app/patches.git C:\T\Libraries\win64\patches
+          if %errorlevel% neq 0 exit /b %errorlevel%
+          git -C C:\T\Libraries\win64\patches checkout 519aaa084608fa6f9a2bfbd1959d133c44d94227
+          if %errorlevel% neq 0 exit /b %errorlevel%
+
+          git clone https://chromium.googlesource.com/breakpad/breakpad C:\T\Libraries\win64\breakpad
+          if %errorlevel% neq 0 exit /b %errorlevel%
+          cd /d C:\T\Libraries\win64\breakpad
+          git checkout dfcb7b6799
+          if %errorlevel% neq 0 exit /b %errorlevel%
+          git apply ..\patches\breakpad.diff
+          if %errorlevel% neq 0 exit /b %errorlevel%
+          git clone -b release-1.11.0 https://github.com/google/googletest src\testing
+          if %errorlevel% neq 0 exit /b %errorlevel%
+
+          set "PATH=C:\T\ThirdParty\gyp;%PATH%"
+          cd /d C:\T\Libraries\win64\breakpad\src\client\windows
+          call gyp --no-circular-check breakpad_client.gyp --format=ninja
+          if %errorlevel% neq 0 exit /b %errorlevel%
+          cd ..\..
+          ninja -C out/Release_x64 common crash_generation_client exception_handler
+          if %errorlevel% neq 0 exit /b %errorlevel%
+
+          cd tools\windows\dump_syms
+          call gyp dump_syms.gyp --format=msvs
+          if %errorlevel% neq 0 exit /b %errorlevel%
+          msbuild -m dump_syms.vcxproj /property:Configuration=Release /property:Platform="x64"
+          if %errorlevel% neq 0 exit /b %errorlevel%
+
+          dir /s /b dump_syms.exe
+          if %errorlevel% neq 0 exit /b %errorlevel%
+          echo PASS: breakpad Release + dump_syms.vcxproj built cleanly in isolation.
+
   prepare-deps:
     name: Prepare Dependencies (win64 Release)
-    runs-on: windows-latest
+    if: inputs.mode == 'full-release'
+    runs-on: windows-2025
     timeout-minutes: 350
     outputs:
       sdk: ${{ steps.meta.outputs.sdk }}
@@ -72,7 +205,7 @@ jobs:
 
           sha256sum "C:/T/tdesktop/$PREPARE_PATH" "C:/T/tdesktop/$QT_VERSION_PATH" | awk '{ print $1 }' > CACHE_KEY.txt
           echo "$SDK" >> CACHE_KEY.txt
-          echo "win64-release-$CACHE_VERSION" >> CACHE_KEY.txt
+          echo "win64-windows-2025-release-$CACHE_VERSION" >> CACHE_KEY.txt
           CACHE_KEY="$(sha256sum CACHE_KEY.txt | awk '{ print $1 }')"
 
           THIRD_PARTY_KEY="nightgram-win64-third-party-$CACHE_VERSION-$CACHE_KEY"
@@ -144,7 +277,7 @@ jobs:
           git config --global core.longpaths true
           git config --global --add safe.directory '*'
 
-      - name: Initialize MSVC x64 Native Tools (14.44)
+      - name: Initialize MSVC x64 Native Tools (14.44 on VS 2022)
         if: steps.lookup-third-party.outputs.cache-hit != 'true' || steps.lookup-libs.outputs.cache-hit != 'true'
         uses: Eden-CI/msvc-dev-cmd@master
         with:
@@ -152,16 +285,31 @@ jobs:
           sdk: ${{ env.SDK }}
           toolset: 14.44
 
-      - name: Verify toolchain
+      - name: Verify toolchain, ATL & DIA SDK (fail-fast)
         if: steps.lookup-third-party.outputs.cache-hit != 'true' || steps.lookup-libs.outputs.cache-hit != 'true'
+        shell: pwsh
         run: |
-          echo TBUILD=%TBUILD%
-          echo LibrariesPath=%LibrariesPath%
-          echo VCToolsVersion=%VCToolsVersion%
-          echo WindowsSDKVersion=%WindowsSDKVersion%
-          cl.exe 2>&1 | findstr /i "Version"
-          cmake --version
-          ninja --version
+          Write-Host "TBUILD            : $env:TBUILD"
+          Write-Host "LibrariesPath     : $env:LibrariesPath"
+          Write-Host "VSINSTALLDIR      : $env:VSINSTALLDIR"
+          Write-Host "VCToolsInstallDir : $env:VCToolsInstallDir"
+          Write-Host "VCToolsVersion    : $env:VCToolsVersion"
+          Write-Host "WindowsSDKVersion : $env:WindowsSDKVersion"
+          & cl.exe 2>&1 | Select-String -Pattern "Version"
+          & cmake --version
+          & ninja --version
+
+          $required = @(
+            (Join-Path $env:VCToolsInstallDir "atlmfc\include\atlbase.h"),
+            (Join-Path $env:VCToolsInstallDir "atlmfc\include\atlcomcli.h"),
+            (Join-Path $env:VCToolsInstallDir "atlmfc\lib\x64\atls.lib"),
+            (Join-Path $env:VSINSTALLDIR "DIA SDK\include\dia2.h")
+          )
+          $missing = $required | Where-Object { -not (Test-Path $_) }
+          if ($missing) {
+            throw "Preflight failed — missing required ATL/DIA files for active toolset:`n$($missing -join "`n")"
+          }
+          Write-Host "Preflight passed: ATL and DIA SDK verified."
 
       - name: Configure NuGet sources
         if: steps.lookup-third-party.outputs.cache-hit != 'true' || steps.lookup-libs.outputs.cache-hit != 'true'
@@ -188,6 +336,7 @@ jobs:
             nightgram-win64-libs-release-${{ env.CACHE_VERSION }}-
 
       - name: Build Dependencies
+        id: build-deps
         if: steps.lookup-third-party.outputs.cache-hit != 'true' || steps.lookup-libs.outputs.cache-hit != 'true'
         run: |
           set CARGO_INCREMENTAL=0
@@ -195,29 +344,46 @@ jobs:
           C:\T\tdesktop\Telegram\build\prepare\win.bat silent
 
       - name: Prune intermediate dependency build artifacts
-        if: steps.lookup-libs.outputs.cache-hit != 'true'
+        if: always() && steps.build-deps.outcome != 'skipped' && steps.lookup-libs.outputs.cache-hit != 'true'
         shell: bash
         run: |
-          find "C:/T/Libraries/win64" '(' '(' ! '(' -name '*.lib' -o -name '*.a' -o -name '*.exe' -o -name '*.h' -o -name '*.hpp' -o -name '*.inc' -o -name '*.cmake' -o -name '*.pc' -o -name '*.prl' -o -name '*.pri' -o -path '*/include/*' -o -path '*/mkspecs/*' -o -path '*/objects-*' -o -path '*/cache_keys/*' -o -path '*/patches/*' -o -path '*/nv-codec-headers/*' -o -path '*/src/wallet_engine/*' ')' -type f ')' -o -empty ')' -delete
+          if [ -d "C:/T/Libraries/win64" ]; then
+            find "C:/T/Libraries/win64" '(' '(' ! '(' -name '*.lib' -o -name '*.a' -o -name '*.exe' -o -name '*.h' -o -name '*.hpp' -o -name '*.inc' -o -name '*.cmake' -o -name '*.pc' -o -name '*.prl' -o -name '*.pri' -o -path '*/include/*' -o -path '*/mkspecs/*' -o -path '*/objects-*' -o -path '*/cache_keys/*' -o -path '*/patches/*' -o -path '*/nv-codec-headers/*' -o -path '*/src/wallet_engine/*' ')' -type f ')' -o -empty ')' -delete
+          fi
 
-      - name: Save ThirdParty cache
-        if: steps.lookup-third-party.outputs.cache-hit != 'true'
+      - name: Save ThirdParty cache (exact on success)
+        if: steps.build-deps.outcome == 'success' && steps.lookup-third-party.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: C:\T\ThirdParty
           key: ${{ steps.meta.outputs.third_party_key }}
 
-      - name: Save Libraries cache
-        if: steps.lookup-libs.outputs.cache-hit != 'true'
+      - name: Save Libraries cache (exact on success)
+        if: steps.build-deps.outcome == 'success' && steps.lookup-libs.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: C:\T\Libraries\win64
           key: ${{ steps.meta.outputs.libs_key }}
 
+      - name: Save partial ThirdParty cache on failure (for resume)
+        if: failure() && steps.build-deps.outcome == 'failure' && steps.lookup-third-party.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: C:\T\ThirdParty
+          key: nightgram-win64-third-party-${{ env.CACHE_VERSION }}-partial-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Save partial Libraries cache on failure (for resume)
+        if: failure() && steps.build-deps.outcome == 'failure' && steps.lookup-libs.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: C:\T\Libraries\win64
+          key: nightgram-win64-libs-release-${{ env.CACHE_VERSION }}-partial-${{ github.run_id }}-${{ github.run_attempt }}
+
   build-nightgram:
     name: Build NightGram Desktop (win64 Release)
+    if: inputs.mode == 'full-release'
     needs: prepare-deps
-    runs-on: windows-latest
+    runs-on: windows-2025
     timeout-minutes: 350
 
     defaults:
@@ -270,7 +436,7 @@ jobs:
           git config --global core.longpaths true
           git config --global --add safe.directory '*'
 
-      - name: Initialize MSVC x64 Native Tools (14.44)
+      - name: Initialize MSVC x64 Native Tools (14.44 on VS 2022)
         uses: Eden-CI/msvc-dev-cmd@master
         with:
           arch: x64
@@ -303,6 +469,7 @@ jobs:
           echo REPO_DIR=%REPO_DIR%
           echo LibrariesPath=%LibrariesPath%
           echo BUILD_CONFIG=%BUILD_CONFIG%
+          echo VSINSTALLDIR=%VSINSTALLDIR%
           echo VCToolsVersion=%VCToolsVersion%
           echo WindowsSDKVersion=%WindowsSDKVersion%
           cl.exe 2>&1 | findstr /i "Version"
