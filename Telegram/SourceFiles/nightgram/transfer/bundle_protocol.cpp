@@ -8,6 +8,7 @@
 #include <QtCore/QRegularExpression>
 #include <QtCore/QUuid>
 #include <algorithm>
+#include <cstring>
 
 namespace NightGram::Transfer {
 namespace {
@@ -141,7 +142,7 @@ QByteArray SerializeManifestJson(const BundleManifest &manifest) {
 		{ "parts", std::move(partsJson) },
 	};
 	const auto dump = root.dump(2);
-	return QByteArray(dump.data(), qsizetype(dump.size()));
+	return QByteArray(dump.data(), int(dump.size()));
 }
 
 std::optional<BundleManifest> ParseManifestJson(const QByteArray &jsonBytes) {

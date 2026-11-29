@@ -23,6 +23,7 @@
 #include "data/stickers/data_stickers.h"
 #include "history/history.h"
 #include "history/history_item.h"
+#include "history/view/history_view_element.h"
 #include "main/main_account.h"
 #include "main/main_app_config.h"
 #include "main/main_domain.h"
@@ -51,6 +52,7 @@
 #include <QtWidgets/QWidget>
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 
 namespace NightGram::Automator {
 
@@ -103,7 +105,7 @@ constexpr auto kMaxScriptExecMs = crl::time(3000);
 [[nodiscard]] QString ExtractJsException(JSContext *ctx) {
 	const auto ex = JS_GetException(ctx);
 	auto msg = JsToQString(ctx, ex);
-	if (JS_IsError(ctx, ex)) {
+	if (JS_IsError(ex)) {
 		const auto stack = JS_GetPropertyStr(ctx, ex, "stack");
 		const auto stackStr = JsToQString(ctx, stack);
 		JS_FreeValue(ctx, stack);
@@ -400,7 +402,7 @@ void PerformForward(
 } // namespace
 
 struct JsBridge {
-	static int InterruptHandler(JSRuntime *rt, void *opaque) {
+	static int InterruptHandler(JSContext *ctx, void *opaque) {
 		const auto engine = static_cast<Engine*>(opaque);
 		return (engine->_execDeadline > 0 && crl::now() > engine->_execDeadline)
 			? 1
@@ -2009,7 +2011,7 @@ bool Engine::dispatchScriptCommand(
 		? replyTo.messageId.msg
 		: MsgId(0);
 
-	const auto ctxObj = JS_NewObject(_ctx);
+	auto ctxObj = JS_NewObject(_ctx);
 	JS_SetPropertyStr(_ctx, ctxObj, "command", QStringToJs(_ctx, cmd));
 	JS_SetPropertyStr(_ctx, ctxObj, "rawArgs", QStringToJs(_ctx, rawArgs));
 	JS_SetPropertyStr(_ctx, ctxObj, "chatId", QStringToJs(_ctx, PeerToExternalId(peer)));
@@ -2094,7 +2096,7 @@ void Engine::onIncomingMessage(not_null<HistoryItem*> item) {
 		return;
 	}
 	_inMessageDispatch = true;
-	const auto msgObj = BuildMessageJsObject(_ctx, item);
+	auto msgObj = BuildMessageJsObject(_ctx, item);
 	const auto global = JS_GetGlobalObject(_ctx);
 	const auto wrapper = JS_GetPropertyStr(_ctx, global, "__ngWrapMessage");
 	auto wrapped = JS_Call(_ctx, wrapper, JS_UNDEFINED, 1, &msgObj);
@@ -2134,7 +2136,7 @@ std::optional<QString> Engine::runBeforeSendHooks(
 	auto currentText = text;
 	const auto hooksCopy = _beforeSendHooks;
 	for (const auto &entry : hooksCopy) {
-		const auto draftObj = JS_NewObject(_ctx);
+		auto draftObj = JS_NewObject(_ctx);
 		JS_SetPropertyStr(_ctx, draftObj, "chatId", QStringToJs(_ctx, PeerToExternalId(peer)));
 		JS_SetPropertyStr(_ctx, draftObj, "chatTitle", QStringToJs(_ctx, peer->name()));
 		JS_SetPropertyStr(_ctx, draftObj, "text", QStringToJs(_ctx, currentText));
@@ -2172,7 +2174,7 @@ bool Engine::shouldHideMessageByScripts(not_null<HistoryItem*> item) {
 		return false;
 	}
 	_inFilterDispatch = true;
-	const auto msgObj = BuildMessageJsObject(_ctx, item);
+	auto msgObj = BuildMessageJsObject(_ctx, item);
 	auto hide = false;
 	const auto hooksCopy = _messageHideHooks;
 	for (const auto &entry : hooksCopy) {
@@ -2218,7 +2220,7 @@ void Engine::triggerMessageMenuAction(int actionId, not_null<HistoryItem*> item)
 		if (entry->id != actionId) {
 			continue;
 		}
-		const auto msgObj = BuildMessageJsObject(_ctx, item);
+		auto msgObj = BuildMessageJsObject(_ctx, item);
 		const auto global = JS_GetGlobalObject(_ctx);
 		const auto wrapper = JS_GetPropertyStr(_ctx, global, "__ngWrapMessage");
 		auto wrapped = JS_Call(_ctx, wrapper, JS_UNDEFINED, 1, &msgObj);
@@ -2262,7 +2264,7 @@ void Engine::triggerChatMenuAction(int actionId, not_null<PeerData*> peer) {
 		if (entry->id != actionId) {
 			continue;
 		}
-		const auto chatObj = BuildChatJsObject(_ctx, peer);
+		auto chatObj = BuildChatJsObject(_ctx, peer);
 		const auto fn = JS_DupValue(_ctx, entry->fn);
 		_execDeadline = crl::now() + kMaxScriptExecMs;
 		const auto res = JS_Call(_ctx, fn, JS_UNDEFINED, 1, &chatObj);

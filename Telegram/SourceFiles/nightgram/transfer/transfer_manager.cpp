@@ -139,6 +139,15 @@ struct StorageModeDecision {
 	return { SplitStorageMode::LowDiskStreaming, available };
 }
 
+[[nodiscard]] QStringList MakeEmptyStringList(int count) {
+	auto list = QStringList();
+	list.reserve(count);
+	for (auto i = 0; i < count; ++i) {
+		list.push_back(QString());
+	}
+	return list;
+}
+
 [[nodiscard]] QString CheckpointPath(const QString &bundleId) {
 	return Settings::CheckpointsDir()
 		+ '/'
@@ -676,7 +685,7 @@ void TransferManager::loadCheckpointsFromDisk() {
 					}
 				}
 				const auto count = int(job->manifest.parts.size());
-				job->downloadedPartPaths = QStringList(count);
+				job->downloadedPartPaths = MakeEmptyStringList(count);
 				job->partStarted.assign(count, false);
 				if (j.contains("downloadedPartPaths") && j["downloadedPartPaths"].is_array()) {
 					const auto &arr = j["downloadedPartPaths"];
@@ -699,9 +708,8 @@ void TransferManager::loadCheckpointsFromDisk() {
 void TransferManager::chooseAndSendFolder(
 		not_null<Window::SessionController*> controller,
 		not_null<History*> history) {
-	const auto parentWidget = controller->content().get();
 	FileDialog::GetFolder(
-		parentWidget,
+		Core::App().getFileDialogParent(),
 		u"Select Folder to Send (NightGram)"_q,
 		QString(),
 		crl::guard(controller, [=](QString &&folderPath) {
@@ -1408,7 +1416,7 @@ void TransferManager::downloadAndReassembleBundle(
 		const auto manifestId = manifestItem->fullId();
 		const auto session = &manifestItem->history()->session();
 		FileDialog::GetFolder(
-			controller->content().get(),
+			Core::App().getFileDialogParent(),
 			u"Choose Destination Folder (NightGram)"_q,
 			Settings::DefaultExtractDir(),
 			crl::guard(controller, [=](QString &&dest) {
@@ -1469,7 +1477,7 @@ void TransferManager::startBundleDownloadToDir(
 	}
 
 	const auto count = int(job->manifest.parts.size());
-	job->downloadedPartPaths = QStringList(count);
+	job->downloadedPartPaths = MakeEmptyStringList(count);
 	job->partStarted.assign(count, false);
 	saveDownloadCheckpoint(job);
 	advanceBundleDownload(job);
@@ -1559,7 +1567,7 @@ bool TransferManager::resumeDownloadJob(const std::shared_ptr<BundleDownloadJob>
 	}
 
 	if (job->downloadedPartPaths.size() != count) {
-		job->downloadedPartPaths = QStringList(count);
+		job->downloadedPartPaths = MakeEmptyStringList(count);
 	}
 	job->partStarted.assign(count, false);
 	job->completedParts = 0;
@@ -1592,7 +1600,7 @@ void TransferManager::advanceBundleDownload(
 		return;
 	}
 	if (job->downloadedPartPaths.size() != totalParts) {
-		job->downloadedPartPaths = QStringList(totalParts);
+		job->downloadedPartPaths = MakeEmptyStringList(totalParts);
 	}
 	if (int(job->partStarted.size()) != totalParts) {
 		job->partStarted.assign(totalParts, false);
@@ -1832,7 +1840,7 @@ void TransferManager::extractZipAsFolder(
 
 	if (askDestination && controller) {
 		FileDialog::GetFolder(
-			controller->content().get(),
+			Core::App().getFileDialogParent(),
 			u"Choose Extract Destination (NightGram)"_q,
 			Settings::DefaultExtractDir(),
 			crl::guard(controller, [=](QString &&dest) {
@@ -1939,7 +1947,7 @@ void TransferManager::onDocumentLoadProgress(
 				}
 			}
 			const auto count = int(job->manifest.parts.size());
-			job->downloadedPartPaths = QStringList(count);
+			job->downloadedPartPaths = MakeEmptyStringList(count);
 			job->partStarted.assign(count, false);
 			saveDownloadCheckpoint(job);
 			advanceBundleDownload(job);

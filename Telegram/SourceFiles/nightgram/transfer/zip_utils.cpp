@@ -621,7 +621,7 @@ QString ComputeFileSha256(
 		if (n == 0) {
 			break;
 		}
-		hasher.addData(QByteArrayView(buffer.constData(), n));
+		hasher.addData(buffer.constData(), int(n));
 		readTotal += n;
 		if (progress && total > 0) {
 			progress(std::clamp(readTotal / float64(total), 0., 1.));
@@ -698,9 +698,8 @@ SplitFileResult SplitFileIntoParts(
 				result.error = u"Disk write failed while splitting file."_q;
 				return result;
 			}
-			const auto view = QByteArrayView(buffer.constData(), n);
-			totalHash.addData(view);
-			partHash.addData(view);
+			totalHash.addData(buffer.constData(), int(n));
+			partHash.addData(buffer.constData(), int(n));
 			remaining -= n;
 			partWritten += n;
 			writtenTotal += n;
@@ -783,7 +782,7 @@ bool SliceFilePart(
 			}
 			return false;
 		}
-		hasher.addData(QByteArrayView(buffer.constData(), n));
+		hasher.addData(buffer.constData(), int(n));
 		remaining -= n;
 	}
 	out.close();
@@ -862,7 +861,7 @@ ReassembleResult ReassemblePartsToFile(
 				return result;
 			}
 			if (verifySha256) {
-				hasher.addData(QByteArrayView(buffer.constData(), n));
+				hasher.addData(buffer.constData(), int(n));
 			}
 			written += n;
 			if (progress && expectedTotal > 0) {

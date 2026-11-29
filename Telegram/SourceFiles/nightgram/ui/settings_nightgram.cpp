@@ -4,6 +4,7 @@
 #include "ayu/ui/boxes/edit_mark_box.h"
 #include "ayu/ui/settings/ayu_builder.h"
 #include "ayu/ui/settings/settings_main.h"
+#include "core/application.h"
 #include "core/file_utilities.h"
 #include "lang/lang_keys.h"
 #include "nightgram/automator/automator_engine.h"
@@ -538,7 +539,7 @@ void BuildCustomizationSection(SectionBuilder &builder, AyuSectionBuilder &ayu) 
 		.icon = { &st::menuIconPalette },
 		.onClick = [=] {
 			FileDialog::GetOpenPath(
-				controller->content().get(),
+				Core::App().getFileDialogParent(),
 				u"Choose Custom NightGram Icon"_q,
 				u"Images & Icons (*.png *.ico *.jpg *.jpeg *.webp *.svg);;All Files (*)"_q,
 				crl::guard(controller, [=](FileDialog::OpenResult &&result) {
@@ -561,7 +562,7 @@ void BuildCustomizationSection(SectionBuilder &builder, AyuSectionBuilder &ayu) 
 const auto kMeta = BuildHelper({
 	.id = NightGramSection::Id(),
 	.parentId = AyuMain::Id(),
-	.title = &tr::ayu_AyuPreferences,
+	.title = u"NightGram Studio"_q,
 	.icon = &st::menuIconPremium,
 }, [](SectionBuilder &builder) {
 	auto ayu = AyuSectionBuilder(builder);

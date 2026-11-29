@@ -275,7 +275,7 @@ void Settings::setCustomWindowTitle(const QString &val) {
 	Save();
 	if (Core::IsAppLaunched()) {
 		if (const auto window = Core::App().activeWindow()) {
-			window->updateTitle();
+			window->widget()->updateTitle();
 		}
 	}
 }

@@ -16,6 +16,7 @@
 #include "ayu/ui/settings/ayu_builder.h"
 #include "ayu/ui/settings/settings_ayu_utils.h"
 #include "ayu/ui/settings/settings_main.h"
+#include "core/application.h"
 #include "core/file_utilities.h"
 #include "inline_bots/bot_attach_web_view.h"
 #include "main/main_session.h"
@@ -72,7 +73,7 @@ void BuildAppIcon(SectionBuilder &builder, AyuSectionBuilder &ayu) {
 		.icon = { &st::menuIconPalette },
 		.onClick = [=] {
 			FileDialog::GetOpenPath(
-				controller->content().get(),
+				Core::App().getFileDialogParent(),
 				u"Choose Custom NightGram Icon"_q,
 				u"Images & Icons (*.png *.ico *.jpg *.jpeg *.webp *.svg);;All Files (*)"_q,
 				crl::guard(controller, [=](FileDialog::OpenResult &&result) {
