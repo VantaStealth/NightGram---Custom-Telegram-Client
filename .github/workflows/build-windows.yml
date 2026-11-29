@@ -45,11 +45,11 @@ jobs:
 
       - name: Prepare build directories
         run: |
-          mkdir %userprofile%\TBuild\Libraries
-          mklink /d %GITHUB_WORKSPACE%\TBuild %userprofile%\TBuild
-          echo TBUILD=%GITHUB_WORKSPACE%\TBuild>>%GITHUB_ENV%
-          echo LibrariesPath=%GITHUB_WORKSPACE%\TBuild\Libraries\win64>>%GITHUB_ENV%
-          echo REPO_DIR=%GITHUB_WORKSPACE%\TBuild\tdesktop>>%GITHUB_ENV%
+          mkdir C:\T\Libraries
+          mklink /d %GITHUB_WORKSPACE%\TBuild C:\T
+          echo TBUILD=C:\T>>%GITHUB_ENV%
+          echo LibrariesPath=C:\T\Libraries\win64>>%GITHUB_ENV%
+          echo REPO_DIR=C:\T\tdesktop>>%GITHUB_ENV%
 
       - name: Checkout NightGram (with submodules)
         uses: actions/checkout@v4
