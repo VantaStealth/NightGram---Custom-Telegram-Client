@@ -19,6 +19,7 @@
 #include "nightgram/nightgram_settings.h"
 #include "nightgram/transfer/zip_utils.h"
 #include "storage/file_upload.h"
+#include "storage/localimageloader.h"
 #include "storage/storage_media_prepare.h"
 #include "styles/style_boxes.h"
 #include "ui/boxes/confirm_box.h"

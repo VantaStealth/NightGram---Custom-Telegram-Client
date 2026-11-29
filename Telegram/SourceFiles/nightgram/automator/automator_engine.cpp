@@ -33,6 +33,7 @@
 #include "nightgram/libs/quickjs/quickjs.h"
 #include "nightgram/nightgram_settings.h"
 #include "nightgram/transfer/transfer_manager.h"
+#include "storage/localimageloader.h"
 #include "storage/storage_media_prepare.h"
 #include "styles/style_boxes.h"
 #include "ui/chat/attach/attach_prepare.h"
@@ -650,11 +651,11 @@ struct JsBridge {
 				TextWithTags{ caption });
 			return JS_UNDEFINED;
 		}
-		Transfer::TransferManager::Instance().sendFileAutoSplit(
+		const auto ok = Transfer::TransferManager::Instance().sendFileAutoSplit(
 			history,
 			path,
 			TextWithTags{ caption });
-		return JS_UNDEFINED;
+		return JS_NewBool(ctx, ok);
 	}
 
 	static JSValue SendFolder(
